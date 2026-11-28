@@ -16,6 +16,14 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  // Внутри else: без этого второй экземпляр успевал поднять второй сервер, окно и движок до выхода.
+  app.whenReady().then(async () => {
+    startEngineIfNeeded().catch(() => {});       // окно открываем сразу; статус движка страница увидит при опросе /health
+    await createWindow();
+  }).catch(err => {
+    dialog.showErrorBox('Univerter не запустился', String(err && err.stack || err));
+    app.quit();
+  });
 }
 
 /* ============================================================
@@ -44,12 +52,14 @@ function engineAlive() {
   });
 }
 
-/* Спрашиваем у py-лаунчера путь к настоящему python.exe. Это важно: py.exe порождает
-   python.exe как ребёнка, и kill() по лаунчеру оставляет сервер-сироту на порту 8765. */
+/* Спрашиваем у py-лаунчера путь к настоящему python.exe (именно -3: py без ключа
+   может указать и Python 2, тогда движок молча умирает на первом же print).
+   Это важно: py.exe порождает python.exe как ребёнка, и kill() по лаунчеру
+   оставляет сервер-сироту на порту 8765. */
 function resolvePython() {
   return new Promise((resolve) => {
     let q;
-    try { q = spawn('py', ['-c', 'import sys; print(sys.executable)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
+    try { q = spawn('py', ['-3', '-c', 'import sys; print(sys.executable)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
     catch (e) { return resolve(null); }
     let out = '', settled = false;
     const done = (r) => { if (!settled) { settled = true; clearTimeout(to); resolve(r); } };
@@ -73,6 +83,7 @@ function trySpawnEngine(cmd, dir, log) {
     try { p = spawn(cmd, ['univerter_server.py'], { cwd: dir, stdio: ['ignore', log, log], windowsHide: true }); }
     catch (e) { return resolve({ outcome: 'no-such-command' }); }
     engineProc = p;
+    p.once('exit', () => { if (engineProc === p) engineProc = null; });  // не держим мёртвый PID: taskkill по переполненному PID убил бы чужой процесс
     let settled = false;
     const to = setTimeout(() => { if (!settled) { settled = true; resolve({ outcome: 'running' }); } }, 3000);
     p.once('error', () => { if (!settled) { settled = true; clearTimeout(to); if (engineProc === p) engineProc = null; resolve({ outcome: 'no-such-command' }); } });
@@ -107,9 +118,12 @@ async function startEngineIfNeeded() {
    ============================================================ */
 let pickedFolder = null;                     // { dir, files: [{name, abs, relPath, size, mtimeMs}] }
 const FOLDER_PICK_LIMIT = 5000;              // защита от безумно больших деревьев
+const FOLDER_FILE_MAX = 300 * 1024 * 1024;   // как MAX_BYTES на сервере: больше он всё равно не примет
+const FOLDER_TOTAL_MAX = 1024 * 1024 * 1024; // содержимое попадает в память рендера — больше не обещаем
 
 async function walkPickedDir(root) {
   const out = [];
+  let total = 0, skippedBig = 0, truncated = false;
   const stack = [root];
   while (stack.length && out.length < FOLDER_PICK_LIMIT) {
     const dir = stack.pop();
@@ -122,12 +136,16 @@ async function walkPickedDir(root) {
       if (!ent.isFile()) continue;
       let size = 0, mtimeMs = 0;
       try { const st = fs.statSync(full); size = Number(st.size); mtimeMs = Number(st.mtimeMs); } catch (e) {}
+      if (size > FOLDER_FILE_MAX) { skippedBig++; continue; }
+      if (total + size > FOLDER_TOTAL_MAX) { truncated = true; break; }
       out.push({ name: ent.name, abs: full, size, mtimeMs,
                  relPath: path.relative(root, full).split(path.sep).join('/') });
-      if (out.length >= FOLDER_PICK_LIMIT) break;
+      total += size;
+      if (out.length >= FOLDER_PICK_LIMIT) { truncated = true; break; }
     }
+    if (truncated) break;
   }
-  return out;
+  return { files: out, skippedBig, truncated };
 }
 
 ipcMain.handle('pick-folder', async (e) => {
@@ -135,10 +153,10 @@ ipcMain.handle('pick-folder', async (e) => {
   const res = await dialog.showOpenDialog(win, { title: 'Выберите папку', properties: ['openDirectory'] });
   if (res.canceled || !res.filePaths.length) return null;
   const dir = res.filePaths[0];
-  const files = await walkPickedDir(dir);
-  pickedFolder = { dir, files };
-  return { dir: path.basename(dir), count: files.length,
-           files: files.map(({ name, relPath, size, mtimeMs }) => ({ name, relPath, size, mtimeMs })) };
+  const walk = await walkPickedDir(dir);
+  pickedFolder = { dir, files: walk.files };
+  return { dir: path.basename(dir), count: walk.files.length, truncated: walk.truncated, skippedBig: walk.skippedBig,
+           files: walk.files.map(({ name, relPath, size, mtimeMs }) => ({ name, relPath, size, mtimeMs })) };
 });
 
 ipcMain.handle('read-picked-file', async (e, index) => {
@@ -163,7 +181,7 @@ function buildMenu() {
     { label: 'Справка', submenu: [{
       label: 'О программе', click: () => dialog.showMessageBox(win, {
         type: 'info', title: 'Univerter', message: 'Univerter ' + app.getVersion(),
-        detail: 'Универсальный конвертер документов. Работает без интернета: все библиотеки и языковые данные входят в комплект.'
+        detail: 'Универсальный конвертер документов. Интерфейс работает без интернета; при первом запуске движок сам докачает недостающие пакеты и веса OCR.'
       }) }] }
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(t));
@@ -199,13 +217,6 @@ async function createWindow() {
   win.on('closed', () => { win = null; });
 }
 
-app.whenReady().then(async () => {
-  startEngineIfNeeded().catch(() => {});       // окно открываем сразу; статус движка страница увидит при опросе /health
-  await createWindow();
-}).catch(err => {
-  dialog.showErrorBox('Univerter не запустился', String(err && err.stack || err));
-  app.quit();
-});
 app.on('window-all-closed', () => {
   // на macOS приложение принято оставлять в доке; сервер при этом продолжает работать
   if (process.platform !== 'darwin') { if (srv) srv.close(); app.quit(); }

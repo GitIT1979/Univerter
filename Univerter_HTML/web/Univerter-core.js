@@ -1846,6 +1846,17 @@ let measureFamily = DEFAULT_MEASURE_FAMILY;
 function getUnicodeFont() {
   if (unicodeFontPromise) return unicodeFontPromise;
   unicodeFontPromise = (async () => {
+    const emb = getEmbeddedFontBase64();                // встроенный шрифт первый: без сети, метрики всегда одни и те же
+    if (emb) {
+      try {
+        const ff = new FontFace('UniverterMeasure', getEmbeddedFontBytes().slice().buffer);
+        await ff.load();
+        document.fonts.add(ff);
+        measureFamily = "'UniverterMeasure', " + DEFAULT_MEASURE_FAMILY;
+      } catch (e) { console.warn('Встроенный шрифт для измерений не подключён:', e); }
+      return { name: 'UniverterUnicode', file: 'univerter-unicode.ttf', base64: emb };
+    }
+    // Встроенного шрифта нет (такое не должно случаться — аварийный путь по сети)
     for (const url of FONT_SOURCES) {
       try {
         const res = await withTimeout(fetch(url, { mode: 'cors' }), 8000, 'шрифт');
@@ -1866,16 +1877,6 @@ function getUnicodeFont() {
         } catch (e) { console.warn('Шрифт для измерений не подключён:', e); }
         return { name: 'UniverterUnicode', file: 'univerter-unicode.ttf', base64: btoa(bin) };
       } catch (e) { console.warn('Шрифт не загружен:', url); }
-    }
-    const emb = getEmbeddedFontBase64();                // CDN недоступен — берём шрифт, встроенный в страницу
-    if (emb) {
-      try {
-        const ff = new FontFace('UniverterMeasure', getEmbeddedFontBytes().slice().buffer);
-        await ff.load();
-        document.fonts.add(ff);
-        measureFamily = "'UniverterMeasure', " + DEFAULT_MEASURE_FAMILY;
-      } catch (e) { console.warn('Встроенный шрифт для измерений не подключён:', e); }
-      return { name: 'UniverterUnicode', file: 'univerter-unicode.ttf', base64: emb };
     }
     console.warn('Юникод-шрифт недоступен — PDF с кириллицей будет отрисован растром.');
     unicodeFontPromise = null; // повторим попытку при следующем вызове
@@ -2515,6 +2516,7 @@ function readEntry(entry, files) {
 }
 
 async function promptUrl() {
+  if (isProcessing) { alert('Идёт обработка — дождитесь окончания'); return; }
   const url = prompt('URL файла (сервер должен разрешать CORS):');
   if (!url) return;
   try {
@@ -2593,21 +2595,27 @@ renameFilesCheckbox.addEventListener('change', () => {
 });
 templateInput.addEventListener('change', () => { refreshNames(); });
 
-$('pickFileBtn').addEventListener('click', () => fileInput.click());
+$('pickFileBtn').addEventListener('click', () => { if (isProcessing) { alert('Идёт обработка — дождитесь окончания'); return; } fileInput.click(); });
 $('pickFolderBtn').addEventListener('click', async () => {
+  if (isProcessing) { alert('Идёт обработка — дождитесь окончания'); return; }
   if (window.univerterFolder) {          // Electron: нативный диалог через main — webkitdirectory там ненадёжен
     const picked = await window.univerterFolder.pick();
     if (!picked || !picked.files.length) return;
-    const files = [];
+    const files = [], failed = [];
     for (let i = 0; i < picked.files.length; i++) {
       const bytes = await window.univerterFolder.read(i);
-      if (!bytes) continue;
+      if (!bytes) { failed.push(picked.files[i].name); continue; }   // ошибки чтения не глотаем молча
       const meta = picked.files[i];
       const f = new File([bytes], meta.name, { lastModified: meta.mtimeMs || 0 });
       f.__relPath = meta.relPath;
       files.push(f);
     }
     if (files.length) await handleFiles(allFiles.concat(files), 'folder');
+    const notes = [];
+    if (failed.length) notes.push(`не удалось прочитать (пропущены): ${failed.length}`);
+    if (picked.skippedBig) notes.push(`файлов больше 300 МБ пропущено: ${picked.skippedBig}`);
+    if (picked.truncated) notes.push(`добавлены первые ${picked.files.length} — папка слишком велика`);
+    if (notes.length) alert(`Добавлено файлов: ${files.length}. ${notes.join('; ')}.`);
     return;
   }
   folderInput.click();                   // браузер: webkitdirectory работает как обычно

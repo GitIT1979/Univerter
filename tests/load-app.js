@@ -59,7 +59,7 @@ for (const name of ORDER.concat('Univerter.html')) {
 
 // 4. Библиотеки лежат локально: приложение не должно тянуть код с CDN
 const VENDOR = ['pdf.min.js', 'pdf.worker.min.js', 'jszip.min.js', 'jspdf.umd.min.js', 'mammoth.browser.min.js',
-                'turndown.js', 'turndown-plugin-gfm.js', 'xlsx.full.min.js', 'FileSaver.min.js'];
+                'turndown.js', 'turndown-plugin-gfm.js', 'xlsx.full.min.js', 'FileSaver.min.js', 'LICENSES.md'];
 for (const name of VENDOR) {
   const a = path.join(WEB, 'vendor', name);
   const b = path.join(SRC, 'vendor', name);
