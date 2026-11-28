@@ -2594,7 +2594,24 @@ renameFilesCheckbox.addEventListener('change', () => {
 templateInput.addEventListener('change', () => { refreshNames(); });
 
 $('pickFileBtn').addEventListener('click', () => fileInput.click());
-$('pickFolderBtn').addEventListener('click', () => folderInput.click());
+$('pickFolderBtn').addEventListener('click', async () => {
+  if (window.univerterFolder) {          // Electron: нативный диалог через main — webkitdirectory там ненадёжен
+    const picked = await window.univerterFolder.pick();
+    if (!picked || !picked.files.length) return;
+    const files = [];
+    for (let i = 0; i < picked.files.length; i++) {
+      const bytes = await window.univerterFolder.read(i);
+      if (!bytes) continue;
+      const meta = picked.files[i];
+      const f = new File([bytes], meta.name, { lastModified: meta.mtimeMs || 0 });
+      f.__relPath = meta.relPath;
+      files.push(f);
+    }
+    if (files.length) await handleFiles(allFiles.concat(files), 'folder');
+    return;
+  }
+  folderInput.click();                   // браузер: webkitdirectory работает как обычно
+});
 $('urlBtn').addEventListener('click', promptUrl);
 $('clearBtn').addEventListener('click', clearAll);
 $('zipBtn').addEventListener('click', () => downloadZip());

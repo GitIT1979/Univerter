@@ -1,5 +1,5 @@
 // Univerter — главный процесс Electron.
-const { app, BrowserWindow, Menu, shell, session, dialog } = require('electron');
+const { app, BrowserWindow, Menu, shell, session, dialog, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -64,16 +64,19 @@ function resolvePython() {
 }
 
 /* outcome: 'running' — за 3 с не умер; 'exited' — интерпретатор есть, но движок завершился;
-   'no-such-command' — интерпретатора нет (пробуем следующий). */
+   'no-such-command' — интерпретатора нет (пробуем следующий).
+   engineProc присваиваем СРАЗУ после spawn: если приложение закроют в первые секунды,
+   will-quit всё равно убьёт запускающийся движок (иначе — сирота на порту 8765). */
 function trySpawnEngine(cmd, dir, log) {
   return new Promise((resolve) => {
     let p;
     try { p = spawn(cmd, ['univerter_server.py'], { cwd: dir, stdio: ['ignore', log, log], windowsHide: true }); }
     catch (e) { return resolve({ outcome: 'no-such-command' }); }
+    engineProc = p;
     let settled = false;
-    const to = setTimeout(() => { if (!settled) { settled = true; resolve({ p, outcome: 'running' }); } }, 3000);
-    p.once('error', () => { if (!settled) { settled = true; clearTimeout(to); resolve({ outcome: 'no-such-command' }); } });
-    p.once('exit', () => { if (!settled) { settled = true; clearTimeout(to); resolve({ outcome: 'exited' }); } });
+    const to = setTimeout(() => { if (!settled) { settled = true; resolve({ outcome: 'running' }); } }, 3000);
+    p.once('error', () => { if (!settled) { settled = true; clearTimeout(to); if (engineProc === p) engineProc = null; resolve({ outcome: 'no-such-command' }); } });
+    p.once('exit', () => { if (!settled) { settled = true; clearTimeout(to); if (engineProc === p) engineProc = null; resolve({ outcome: 'exited' }); } });
   });
 }
 
@@ -89,11 +92,61 @@ async function startEngineIfNeeded() {
   try { log = fs.openSync(logPath, 'a'); } catch (e) { log = 'ignore'; }
   const pyExe = await resolvePython();
   for (const cmd of [pyExe, 'python'].filter(Boolean)) {
-    const { p, outcome } = await trySpawnEngine(cmd, dir, log);
-    if (outcome === 'running') { engineProc = p; return; }
+    const { outcome } = await trySpawnEngine(cmd, dir, log);
+    if (outcome === 'running') return;
     if (outcome === 'exited') break;                         // интерпретатор есть, но движок упал — другой не поможет
   }
 }
+
+/* ============================================================
+   Выбор папки в десктопе. <input webkitdirectory> в Electron ненадёжен —
+   диалог может молча не открываться, поэтому кнопка «Добавить папку»
+   идёт через нативный dialog.showOpenDialog, а файлы читает main-процесс.
+   Пути наружу не передаются: рендер обращается к файлу по индексу последней
+   выбранной папки. Браузерная версия продолжает пользоваться webkitdirectory.
+   ============================================================ */
+let pickedFolder = null;                     // { dir, files: [{name, abs, relPath, size, mtimeMs}] }
+const FOLDER_PICK_LIMIT = 5000;              // защита от безумно больших деревьев
+
+async function walkPickedDir(root) {
+  const out = [];
+  const stack = [root];
+  while (stack.length && out.length < FOLDER_PICK_LIMIT) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (e) { continue; }                                  // недоступная подпапка — пропускаем
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) { stack.push(full); continue; }
+      if (!ent.isFile()) continue;
+      let size = 0, mtimeMs = 0;
+      try { const st = fs.statSync(full); size = Number(st.size); mtimeMs = Number(st.mtimeMs); } catch (e) {}
+      out.push({ name: ent.name, abs: full, size, mtimeMs,
+                 relPath: path.relative(root, full).split(path.sep).join('/') });
+      if (out.length >= FOLDER_PICK_LIMIT) break;
+    }
+  }
+  return out;
+}
+
+ipcMain.handle('pick-folder', async (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  const res = await dialog.showOpenDialog(win, { title: 'Выберите папку', properties: ['openDirectory'] });
+  if (res.canceled || !res.filePaths.length) return null;
+  const dir = res.filePaths[0];
+  const files = await walkPickedDir(dir);
+  pickedFolder = { dir, files };
+  return { dir: path.basename(dir), count: files.length,
+           files: files.map(({ name, relPath, size, mtimeMs }) => ({ name, relPath, size, mtimeMs })) };
+});
+
+ipcMain.handle('read-picked-file', async (e, index) => {
+  const i = Number(index);
+  if (!pickedFolder || !Number.isInteger(i) || i < 0 || i >= pickedFolder.files.length) return null;
+  try { return await fs.promises.readFile(pickedFolder.files[i].abs); }
+  catch (err) { return null; }
+});
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
