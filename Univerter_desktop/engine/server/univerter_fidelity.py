@@ -177,7 +177,8 @@ def docx_to_pdf(src, out_dir, soffice, timeout, log=print, quality='high'):
         for fmt in (opts, 'pdf'):
             cmd = base + ['--convert-to', fmt, '--outdir', str(out_dir), str(src)]
             try:
-                last = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                last = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                                      encoding='utf-8', errors='replace')   # иначе декод вывода soffice в cp1251 может уронить успешную конвертацию
             except subprocess.TimeoutExpired:
                 raise RuntimeError(
                     f'LibreOffice не ответил за {timeout} с. '

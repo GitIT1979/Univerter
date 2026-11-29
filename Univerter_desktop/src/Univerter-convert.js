@@ -250,6 +250,9 @@ async function probeHelper(force) {
 }
 
 async function convertViaHelper(file, to, index, baseName) {
+  if (file.size > 300 * 1024 * 1024) {          // сервер режет по MAX_BYTES=300 МБ — сообщаем сразу понятным текстом
+    throw new Error('Файл больше 300 МБ — локальный движок его не примет');
+  }
   updateFileStatus(index, 'processing', '🖥️ Локальный движок...');
   updateFileProgress(index, 20, 'Локальный движок...');
   // Для больших файлов (>20 МБ) автоматически используем быстрый режим

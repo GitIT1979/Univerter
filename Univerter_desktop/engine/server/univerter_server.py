@@ -20,6 +20,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -141,8 +142,9 @@ def ensure_packages():
             importlib.invalidate_caches()                  # pip дописал в site-packages уже после старта
             if err or importlib.util.find_spec(mod) is None:
                 INSTALL[mod] = 'failed'
-                INSTALL['error'] = f'{mod}: {err or "пакет не найден даже после установки"}'
-                print(f'[deps] ✗ {INSTALL["error"]}', flush=True)
+                msg = f'{mod}: {err or "пакет не найден даже после установки"}'
+                INSTALL['error'] = f'{INSTALL["error"]}; {msg}' if INSTALL['error'] else msg   # копим все провалы, а не только последний
+                print(f'[deps] ✗ {msg}', flush=True)
             else:
                 INSTALL[mod] = 'installed'
                 print(f'[deps] ✓ {mod} установлен', flush=True)
@@ -391,7 +393,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, f.read_bytes(), MIME.get(f.suffix, 'application/octet-stream'))
         if path.startswith('/vendor/'):                 # локальные библиотеки интерфейса
             name = path[len('/vendor/'):]
-            if not name or name.startswith('.') or '/' in name or '\\' in name:
+            # Строгий белый список имён: иначе 'C:secret.txt' проходит как drive-relative
+            # путь (pathlib отбрасывает всё до сегмента с буквой диска) и уходит из vendor.
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}', name):
                 return self._json(404, {'error': 'not found'})
             f = WEB / 'vendor' / name
             if not f.is_file():
@@ -399,13 +403,38 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, f.read_bytes(), MIME.get(f.suffix, 'application/octet-stream'))
         self._json(404, {'error': 'not found'})
 
+    def _drain_body(self, length):
+        """Дочитываем и выбрасываем тело запроса. Без этого ранний отказ (403/404/413)
+        рвёт соединение во время загрузки — браузер вместо JSON-ошибки видит сетевой сбой."""
+        try:
+            remaining = min(int(length), 2 * MAX_BYTES)
+        except (TypeError, ValueError):
+            return
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def do_POST(self):
+        try:
+            declared = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            declared = 0
         if not origin_ok(self.headers.get('Origin'), self.headers):
+            self._drain_body(declared)
             return self._json(403, {'error': 'origin not allowed'})
         url = urllib.parse.urlparse(self.path)
         if url.path not in ('/convert', '/ocr'):
+            self._drain_body(declared)
             return self._json(404, {'error': 'not found'})
         to = urllib.parse.parse_qs(url.query).get('to', [''])[0]
+        if url.path == '/convert' and to not in ('pdf', 'docx'):   # у /ocr параметра to нет
+            self._drain_body(declared)
+            return self._json(400, {'error': 'неизвестное направление конвертации'})
         quality = urllib.parse.parse_qs(url.query).get('quality', ['high'])[0]
         if quality not in ('high', 'fast'):
             quality = 'high'
@@ -416,6 +445,7 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             return self._json(400, {'error': 'пустой запрос: нужен файл в теле'})
         if length > MAX_BYTES:
+            self._drain_body(length)
             return self._json(413, {'error': f'файл больше {MAX_BYTES // 1048576} МБ'})
 
         td = tempfile.mkdtemp(prefix='univerter_req_')
@@ -461,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
-        warn = urllib.parse.quote(json.dumps(log, ensure_ascii=False))[:6000]
+        warn = urllib.parse.quote(json.dumps(log, ensure_ascii=False)[:5900])   # режем ДО quoting: иначе можно разрезать %XX-последовательность
         ctype = 'application/pdf' if to == 'pdf' else \
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         self._send(200, body, ctype, extra={'X-Univerter-Warnings': warn})

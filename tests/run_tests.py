@@ -384,6 +384,10 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             p4.close()
         finally:
             srv.terminate()
+            try:
+                srv.wait(timeout=5)
+            except Exception:
+                srv.kill()
 
     # ------------------------------------------------------------------ 13
     section('13. Превью содержимого выбранной папки')

@@ -16,6 +16,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -87,9 +88,17 @@ def main():
         cwd=str(SERVER_DIR), env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
+    stderr_tail = []                              # труба должна читаться постоянно — иначе ребёнок блокируется на ~64 КБ
+    def _drain_stderr():
+        try:
+            for line in iter(proc.stderr.readline, b''):
+                stderr_tail.append(line.decode('utf-8', 'replace'))
+        except Exception:
+            pass
+    threading.Thread(target=_drain_stderr, daemon=True).start()
     try:
         if not wait_ready(port):
-            err = proc.stderr.read().decode('utf-8', 'replace') if proc.stderr else ''
+            err = ''.join(stderr_tail)
             print('✗ сервис не поднялся\n' + err[:800])
             return 1
 
