@@ -2684,7 +2684,17 @@ $('pickFolderBtn').addEventListener('click', async () => {
   if (isProcessing) { alert('Идёт обработка — дождитесь окончания'); return; }
   if (window.univerterFolder) {          // Electron: нативный диалог через main — webkitdirectory там ненадёжен
     const picked = await window.univerterFolder.pick();
-    if (!picked || !picked.files.length) return;
+    if (!picked) {
+      showNotice('Не удалось открыть диалог выбора папки. Подробности — в %APPDATA%\\Univerter\\engine.log', 'warn');
+      return;
+    }
+    if (picked.canceled) {
+      showNotice('Диалог выбора папки закрылся без выбора. Если окно диалога не появлялось — оно могло ' +
+        'скрыться за полноэкранной игрой или другим приложением: переключитесь в окно Univerter (Alt+Tab), ' +
+        'сверните мешающее окно и попробуйте ещё раз.', 'warn');
+      return;
+    }
+    if (!picked.files.length) return;
     const files = [], failed = [];
     for (let i = 0; i < picked.files.length; i++) {
       const bytes = await window.univerterFolder.read(i);

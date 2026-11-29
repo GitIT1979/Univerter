@@ -163,6 +163,11 @@ ipcMain.handle('pick-folder', async (e) => {
     if (process.env.UNIVERTER_TEST_FOLDER) {     // тестовый шов для e2e: диалог подменяется переменной окружения
       res = { canceled: false, filePaths: [process.env.UNIVERTER_TEST_FOLDER] };
     } else {
+      if (win) {                                 // поднимаем окно: за полноэкранной игрой модальный диалог
+        if (win.isMinimized()) win.restore();    // невидим и закрывается, не дожидаясь выбора
+        win.show();
+        win.focus();
+      }
       res = await dialog.showOpenDialog(win, { title: 'Выберите папку', properties: ['openDirectory'] });
     }
   } catch (err) {
@@ -171,7 +176,7 @@ ipcMain.handle('pick-folder', async (e) => {
   }
   if (res.canceled || !res.filePaths.length) {
     logPick('диалог закрыт без выбора');
-    return null;
+    return { canceled: true };
   }
   const dir = res.filePaths[0];
   const walk = await walkPickedDir(dir);
