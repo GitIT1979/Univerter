@@ -100,19 +100,27 @@ async function startConversion() {
     item.result = null;
     item.errorDetails = null;
     updateFileProgress(i, 0, '');
-    updateFileStatus(i, 'processing', '⏳ В очереди');
+    updateFileStatus(i, item.skipped ? 'ignored' : 'processing', item.skipped ? '⏭️ Пропущен' : '⏳ В очереди');
   });
   rebuildConvertedFiles();
-  setOverallProgress(0, filesToProcess.length, 'Обработка...', '');
+  const activeTotal = filesToProcess.filter(it => !it.skipped).length;
+  setOverallProgress(0, activeTotal, 'Обработка...', '');
 
   let success = 0, fallbacks = 0, errors = 0, skipped = 0, stopped = false;
   let lastStarted = -1;
+  let activeDone = 0;
   const startedAt = Date.now();
 
   try {
     for (let i = 0; i < filesToProcess.length; i++) {
       if (stopRequested) { stopped = true; break; }
       const item = filesToProcess[i];
+      if (item.skipped) {                                     // вручную пропущенные: бейдж стоит, из счётчика исключены
+        skipped++;
+        updateFileStatus(i, 'ignored', '⏭️ Пропущен');
+        continue;
+      }
+      activeDone++;
       lastStarted = i;
       progressCurrentFile.textContent = item.file.name;
 
@@ -159,13 +167,14 @@ async function startConversion() {
 
       await renameByContent(i, item);   // осмысленное имя для автоимён (IMG_…, scan…)
       rebuildConvertedFiles();
-      setOverallProgress(i + 1, filesToProcess.length, 'Обработка...', item.file.name);
+      setOverallProgress(activeDone, activeTotal, 'Обработка...', item.file.name);
       await sleep(0);
     }
   } finally {
     isProcessing = false;
     setModeLocked(false);
-    convertBtn.disabled = filesToProcess.length === 0;
+    updateConvertAvailability();
+    refreshQueueButtons();
     stopBtn.disabled = true;
     rebuildConvertedFiles();
   }

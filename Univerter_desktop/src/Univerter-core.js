@@ -38,6 +38,8 @@ const progressCurrentFile = $('progressCurrentFile');
 const renameFilesCheckbox = $('renameFiles');
 const fallbackModeCheckbox = $('fallbackMode');
 const templateInput = $('template');
+const skipSelectedBtn = $('skipSelectedBtn');
+const restoreSelectedBtn = $('restoreSelectedBtn');
 
 let allFiles = [];
 let filesToProcess = [];
@@ -45,6 +47,10 @@ let convertedFiles = [];
 let isProcessing = false;
 let stopRequested = false;
 let rebuildSeq = 0;
+/* Ручная выборка строк в очереди: клик — одна, Ctrl+клик — добавить/убрать,
+   Shift+клик — диапазон от «якоря». Пропущенные (skipped) не конвертируются. */
+const selectedRows = new Set();
+let selectionAnchor = null;
 const stopWaiters = new Set();
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -1064,11 +1070,61 @@ async function rebuildFileList() {
     addToList(file.name, naming.name, naming.method, status, cls, index);
   }
 
-  convertBtn.disabled = filesToProcess.length === 0;
+  selectedRows.clear(); selectionAnchor = null;      // пересборка очереди сбрасывает выборку
+  updateConvertAvailability();
+  refreshQueueButtons();
   progressTotal.textContent = filesToProcess.length;
   if (allFiles.length) {
     progressTitle.textContent = `К обработке: ${filesToProcess.length}, пропущено: ${ignored}`;
   }
+}
+
+/* Бейдж строки по её элементу очереди (единый источник истины для rebuild и «Вернуть») */
+function badgeForItem(item) {
+  const ext = detectFileType(item.file) || item.file._sniffedExt || '';
+  if (item.action === 'copy') return 'Копирование';
+  if (item.action === 'keep') return `Оставляется как ${String(ext).toUpperCase()}`;
+  let s = `→ ${item.targetExt.toUpperCase()}`;
+  if (ext === 'pdf' && (item.targetExt === 'md' || item.targetExt === 'docx')) {
+    s = `→ ${item.targetExt.toUpperCase()} (текст + OCR)`;
+  }
+  return s;
+}
+
+function rowClassForItem(item) {
+  return item.action === 'convert' ? 'converted' : item.action === 'copy' ? 'copied' : 'xls-keep';
+}
+
+function updateConvertAvailability() {
+  convertBtn.disabled = !filesToProcess.some(it => !it.skipped);
+}
+
+function refreshQueueButtons() {
+  const has = selectedRows.size > 0 && !isProcessing;
+  skipSelectedBtn.disabled = !has;
+  restoreSelectedBtn.disabled = !has;
+  updateConvertAvailability();                       // пропуск/возврат меняют множество активных файлов
+}
+
+function setSkippedSelected(skip) {
+  if (isProcessing) return;
+  for (const i of [...selectedRows]) {
+    const item = filesToProcess[i];
+    if (!item) continue;
+    item.skipped = skip;
+    const li = fileList.querySelector(`li[data-index="${i}"]`);
+    if (li) {
+      li.classList.remove('processing', 'ready', 'error', 'ocr-processing', 'fallback', 'ignored', 'converted', 'copied', 'xls-keep', 'row-selected');
+      li.classList.add(skip ? 'ignored' : rowClassForItem(item));
+      const badge = li.querySelector('.status-badge');
+      if (badge) badge.textContent = skip ? '⏭️ Пропущен' : badgeForItem(item);
+      const err = li.querySelector('.file-error-reason');
+      if (err) { err.style.display = 'none'; err.innerHTML = ''; }
+    }
+  }
+  selectedRows.clear();
+  selectionAnchor = null;
+  refreshQueueButtons();
 }
 
 function addToList(originalName, newName, namingMethod, status, className, index) {
@@ -1105,13 +1161,39 @@ function addToList(originalName, newName, namingMethod, status, className, index
 
 fileList.addEventListener('click', (e) => {
   const btn = e.target.closest('.download-btn');
-  if (!btn || btn.disabled) return;
-  const index = parseInt(btn.dataset.index, 10);
-  if (Number.isNaN(index) || index < 0) return;
-  if (btn.dataset.retry === 'true') retrySingleFile(index);
-  else if (btn.dataset.original === 'true') downloadSingleFile(index, true);
-  else if (btn.dataset.details === 'true') showErrorDetails(index);
-  else downloadSingleFile(index, false);
+  if (btn) {
+    if (btn.disabled) return;
+    const index = parseInt(btn.dataset.index, 10);
+    if (Number.isNaN(index) || index < 0) return;
+    if (btn.dataset.retry === 'true') retrySingleFile(index);
+    else if (btn.dataset.original === 'true') downloadSingleFile(index, true);
+    else if (btn.dataset.details === 'true') showErrorDetails(index);
+    else downloadSingleFile(index, false);
+    return;
+  }
+  // Выборка строк: клик — одна строка, Ctrl+клик — добавить/убрать, Shift+клик — диапазон
+  const li = e.target.closest('li[data-index]');
+  if (!li || isProcessing) return;
+  const index = parseInt(li.dataset.index, 10);
+  if (Number.isNaN(index) || index < 0) return;        // игнорируемые строки не выбираются
+  if (e.shiftKey && selectionAnchor !== null) {
+    const lo = Math.min(selectionAnchor, index), hi = Math.max(selectionAnchor, index);
+    selectedRows.clear();
+    for (let i = lo; i <= hi; i++) selectedRows.add(i);
+  } else if (e.ctrlKey || e.metaKey) {
+    if (selectedRows.has(index)) selectedRows.delete(index); else selectedRows.add(index);
+    selectionAnchor = index;
+  } else {
+    selectedRows.clear();
+    selectedRows.add(index);
+    selectionAnchor = index;
+  }
+  document.querySelectorAll('#fileList li.row-selected').forEach(el => el.classList.remove('row-selected'));
+  for (const i of selectedRows) {
+    const el = fileList.querySelector(`li[data-index="${i}"]`);
+    if (el) el.classList.add('row-selected');
+  }
+  refreshQueueButtons();
 });
 
 /* errorReason — уже готовая HTML-строка; пользовательские данные
@@ -2550,9 +2632,11 @@ function clearAll() {
   allFiles = []; filesToProcess = []; convertedFiles = [];
   fileList.innerHTML = '';
   hideFolderPreview();
+  selectedRows.clear(); selectionAnchor = null;
   fileInput.value = ''; folderInput.value = '';
   overallProgress.classList.remove('active');
   progressBarFill.style.width = '0%';
+  refreshQueueButtons();
   convertBtn.disabled = true;
 }
 
@@ -2622,6 +2706,8 @@ $('pickFolderBtn').addEventListener('click', async () => {
 });
 $('urlBtn').addEventListener('click', promptUrl);
 $('clearBtn').addEventListener('click', clearAll);
+skipSelectedBtn.addEventListener('click', () => setSkippedSelected(true));
+restoreSelectedBtn.addEventListener('click', () => setSkippedSelected(false));
 $('zipBtn').addEventListener('click', () => downloadZip());
 $('separateBtn').addEventListener('click', () => downloadAllSeparate());
 $('saveBtn').addEventListener('click', () => saveAll());
