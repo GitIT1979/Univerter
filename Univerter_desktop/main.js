@@ -154,21 +154,30 @@ async function walkPickedDir(root) {
 
 ipcMain.handle('pick-folder', async (e) => {
   const win = BrowserWindow.fromWebContents(e.sender);
+  const logPick = (msg) => {                                   // любой исход диалога — в лог, иначе «пустая очередь» не от diagnosтировать
+    try { fs.appendFileSync(path.join(app.getPath('userData'), 'engine.log'),
+      `${new Date().toISOString()} pick-folder: ${msg}\n`); } catch (err) {}
+  };
   let res;
-  if (process.env.UNIVERTER_TEST_FOLDER) {     // тестовый шов для e2e: диалог подменяется переменной окружения
-    res = { canceled: false, filePaths: [process.env.UNIVERTER_TEST_FOLDER] };
-  } else {
-    res = await dialog.showOpenDialog(win, { title: 'Выберите папку', properties: ['openDirectory'] });
+  try {
+    if (process.env.UNIVERTER_TEST_FOLDER) {     // тестовый шов для e2e: диалог подменяется переменной окружения
+      res = { canceled: false, filePaths: [process.env.UNIVERTER_TEST_FOLDER] };
+    } else {
+      res = await dialog.showOpenDialog(win, { title: 'Выберите папку', properties: ['openDirectory'] });
+    }
+  } catch (err) {
+    logPick(`ОШИБКА ДИАЛОГА: ${err && err.message || err}`);
+    return null;
   }
-  if (res.canceled || !res.filePaths.length) return null;
+  if (res.canceled || !res.filePaths.length) {
+    logPick('диалог закрыт без выбора');
+    return null;
+  }
   const dir = res.filePaths[0];
   const walk = await walkPickedDir(dir);
   pickedFolder = { dir, files: walk.files };
-  try {                                                        // диагностика: результат выбора виден в логе приложения
-    fs.appendFileSync(path.join(app.getPath('userData'), 'engine.log'),
-      `${new Date().toISOString()} pick-folder: ${dir} — файлов: ${walk.files.length}` +
-      `${walk.skippedBig ? `, пропущено больших: ${walk.skippedBig}` : ''}${walk.truncated ? ', усечено' : ''}\n`);
-  } catch (logErr) {}
+  logPick(`${dir} — файлов: ${walk.files.length}` +
+          `${walk.skippedBig ? `, пропущено больших: ${walk.skippedBig}` : ''}${walk.truncated ? ', усечено' : ''}`);
   return { v: 2, dir: path.basename(dir), count: walk.files.length, truncated: walk.truncated, skippedBig: walk.skippedBig,
            files: walk.files.map(({ name, relPath, size, mtimeMs }) => ({ name, relPath, size, mtimeMs })) };
 });
