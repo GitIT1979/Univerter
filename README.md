@@ -5,6 +5,7 @@
 
 | Папка | Что это | Запуск |
 |---|---|---|
+| корень | **весь функционал одним файлом** | `.\Univerter.bat` — сам запустит движок и приложение |
 | `Univerter_HTML/` | браузерная версия + локальный Python-движок | `cd Univerter_HTML` → `.\setup.bat` (один раз) → `.\Univerter.bat` |
 | `Univerter_desktop/` | Electron-оболочка (Windows/macOS/Linux) | `cd Univerter_desktop` → `.\Univerter.bat` — интерфейс + локальный движок одним файлом |
 
@@ -41,6 +42,7 @@ python tests/run_tests.py          # регрессия интерфейса в 
 ## Структура
 
 ```
+Univerter.bat        # корень: полный запуск (packaged-приложение из dist/, иначе dev-режим)
 Univerter_HTML/
 ├── web/            # интерфейс: Univerter.html + config/core/convert + vendor/
 ├── server/         # univerter_server.py (HTTP), univerter_fidelity.py (LibreOffice, pdf2docx)
