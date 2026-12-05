@@ -194,6 +194,70 @@ ipcMain.handle('read-picked-file', async (e, index) => {
   catch (err) { return null; }
 });
 
+/* ============================================================
+   Сохранение результатов в папку (кнопка «В папку»). Браузерного showDirectoryPicker
+   в Electron нет, поэтому папку выбирает нативный диалог, а файлы пишет main-процесс.
+   Как и в pick-folder, путь наружу не передаётся: рендер знает только имя папки и
+   обращается к файлам по именам. Писать можно только внутрь выбранной папки и одной
+   её подпапки (Univerter_results рендер создаёт через save-dir), имена — без разделителей путей.
+   ============================================================ */
+let saveRoot = null, saveTarget = null;        // выбранная папка и папка, в которую идёт запись
+const SAFE_NAME = n => typeof n === 'string' && n.length > 0 && n.length < 255 &&
+  path.basename(n) === n && n !== '.' && n !== '..' && !/[\\/:*?"<>|\u0000]/.test(n);
+const logSave = (msg) => {                     // любой исход диалога — в лог, как у pick-folder
+  try { fs.appendFileSync(path.join(app.getPath('userData'), 'engine.log'), `${new Date().toISOString()} save-pick: ${msg}\n`); } catch (err) {}
+};
+
+ipcMain.handle('save-pick', async (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  saveRoot = saveTarget = null;                 // новый выбор — прежняя папка забывается
+  let res;
+  try {
+    if (process.env.UNIVERTER_TEST_SAVE_FOLDER) {   // тестовый шов для e2e: диалог подменяется переменной окружения
+      res = { canceled: false, filePaths: [process.env.UNIVERTER_TEST_SAVE_FOLDER] };
+    } else {
+      if (win) {                                 // поднимаем окно: за полноэкранной игрой модальный диалог невидим
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+      res = await dialog.showOpenDialog(win, { title: 'Куда сохранить результаты', defaultPath: app.getPath('downloads'),
+                                               properties: ['openDirectory', 'createDirectory'] });
+    }
+  } catch (err) {
+    logSave(`ОШИБКА ДИАЛОГА: ${err && err.message || err}`);
+    return { canceled: true };
+  }
+  if (res.canceled || !res.filePaths.length) {
+    logSave('диалог закрыт без выбора');
+    return { canceled: true };
+  }
+  saveRoot = saveTarget = res.filePaths[0];
+  logSave(saveRoot);
+  return { name: path.basename(saveRoot) };
+});
+
+ipcMain.handle('save-dir', async (e, name, create) => {      // подпапка выбранной папки — ровно один уровень
+  if (!saveRoot || !SAFE_NAME(name)) return { ok: false, error: 'недопустимое имя папки' };
+  const dir = path.join(saveRoot, name);
+  try {
+    if (create) await fs.promises.mkdir(dir, { recursive: true });
+    else if (!(await fs.promises.stat(dir)).isDirectory()) return { ok: false, error: 'это не папка' };
+  } catch (err) { return { ok: false, error: err.message }; }
+  saveTarget = dir;
+  return { ok: true };
+});
+
+ipcMain.handle('save-has', async (e, name) => !!(saveRoot && saveTarget && SAFE_NAME(name) && fs.existsSync(path.join(saveTarget, name))));
+
+ipcMain.handle('save-write', async (e, name, bytes) => {
+  if (!saveRoot || !saveTarget || !SAFE_NAME(name) || bytes == null) return { ok: false, error: 'недопустимое имя файла' };
+  try {
+    await fs.promises.writeFile(path.join(saveTarget, name), Buffer.from(bytes));   // перезапись — как createWritable в браузере
+    return { ok: true };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const t = [

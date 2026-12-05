@@ -13,7 +13,8 @@
      (без сдвига по часовому поясу);
    - retrySingleFile сбрасывает stopRequested и активирует
      stopBtn — повтор после «Остановить» работает;
-   - saveAll оборачивает localStorage в try/catch;
+   - saveAll пишет в подпапку Univerter_results выбранной папки (в Electron —
+     через main-процесс: см. electronDirHandle и save-* в main.js);
    - stopConversion отклоняет ожидающие запросы к движку распознавания.
    ============================================================ */
 
@@ -437,6 +438,7 @@ async function convertPdf(file, targetExt, index, baseName) {
     file._docText = '';
     file._docHeadings = [];
     let usefulOcrPages = 0;
+    let reliableOcr = false;                       // хоть одна страница распознана надёжно — имя по содержимому возможно
     let text = '';
     const images = [];
     const textPageNums = [];
@@ -465,6 +467,7 @@ async function convertPdf(file, targetExt, index, baseName) {
       updateFileStatus(index, 'ocr-processing', `🔍 OCR стр. ${p}/${info.pages}`);
       const pageResult = await processPdfPageRobust(pdf, p, index, info.pages);
       if (pageResult.quality && pageResult.quality.useful) usefulOcrPages++;
+      if (pageResult.quality && pageResult.quality.reliable) reliableOcr = true;
       if (p <= 3 && pageResult.headings) file._docHeadings.push(...pageResult.headings);
       const pageName = pageResult.titleText != null ? pageResult.titleText : (pageResult.text || '');
       if (p <= 3 && pageName.trim()) file._docText = ((file._docText || '') + '\n' + pageName).slice(0, DOC_TEXT_MAX);
@@ -479,6 +482,7 @@ async function convertPdf(file, targetExt, index, baseName) {
       }
       releaseCanvas(pageResult.canvas);
     }
+    if (ocrPages && !textPageNums.length) file._docMeta = { ocr: true, reliable: reliableOcr };   // весь файл — скан: имя по содержимому только при надёжном OCR
     // страницы-картинки без полезного текста: ни текстового слоя, ни надёжного OCR — не конвертируем
     if (shouldSkipUseless() && ocrPages > 0 && !textPageNums.length && !usefulOcrPages && ['md', 'docx'].includes(targetExt)) {
       throw makeSkip(`на ${ocrPages} стр. нет надёжно распознанного текста — файл состоит только из изображений без полезной информации`);
@@ -545,10 +549,14 @@ async function convertImage(file, targetExt, index, baseName) {
   }
   file._docHeadings = ocr.headings || [];
   file._docText = ocr.titleText != null ? ocr.titleText : (ocr.text || '');   // для имени файла — только уверенно распознанный текст, без повторного OCR
+  file._docMeta = { ocr: true, reliable: !!(ocr.quality && ocr.quality.reliable) };   // имя по содержимому — только если тексту можно верить
 
   try {
-    if (shouldSkipUseless() && !(ocr.quality && ocr.quality.useful)) {
-      const q = ocr.quality || {};
+    const q = ocr.quality || {};
+    // Страница с текстом, который не удалось прочесть (почерк, обрезок фото), — всё равно документ:
+    // в DOCX и PDF она сохраняется картинкой, а не пропускается. MD без текста не сделать.
+    const isDocPage = q.detectedLines >= CONFIG.ocrPageMinLines;
+    if (shouldSkipUseless() && !q.useful && !(isDocPage && ['pdf', 'docx'].includes(targetExt))) {
       throw makeSkip(`надёжно распознано слов: ${q.goodWords || 0} (из ${q.totalWords || 0}) — на изображении нет текста, пригодного для документа`);
     }
     if (targetExt === 'pdf') {
@@ -563,12 +571,13 @@ async function convertImage(file, targetExt, index, baseName) {
       return { name: baseName + '.md', blob: new Blob([md], { type: 'text/markdown;charset=utf-8' }) };
     }
 
-    if (ocr.text.trim().length >= 30) return { name: baseName + '.docx', blob: await createSimpleDocx(ocr.text) };
-    const blob = await canvasToBlob(ocr.canvas, 'image/jpeg', CONFIG.jpegQuality);
-    return {
-      name: baseName + '.docx',
-      blob: await createDocxFromImages([{ blob, width: ocr.canvas.width, height: ocr.canvas.height }], baseName)
-    };
+    // DOCX: сначала страница-картинка (документ всегда показывает оригинал), затем — распознанный
+    // текст, но только если языковая проверка ему доверяет: почерк распознаватель превращает в псевдослова
+    const embed = canvasForEmbed(ocr.canvas, 2500);
+    try {
+      const blob = await canvasToBlob(embed, 'image/jpeg', CONFIG.jpegQuality);
+      return { name: baseName + '.docx', blob: await createDocxFromImages([{ blob, width: embed.width, height: embed.height }], baseName, q.reliable ? ocr.text : '') };
+    } finally { if (embed !== ocr.canvas) releaseCanvas(embed); }
   } finally {
     releaseCanvas(source);
     if (ocr && ocr.canvas !== source) releaseCanvas(ocr.canvas);
@@ -898,6 +907,10 @@ function downloadSingleFile(index, isOriginal = false) {
   list.forEach((r, i) => setTimeout(() => downloadBlob(r.blob, r.name), i * 400));
 }
 
+/* JSZip пишет время файла в архив полями getUTC…, хотя формат ZIP ждёт местное: без сдвига
+   распакованные файлы выглядят на час старше. Отдаём дату, у которой «UTC» равно местному времени. */
+const zipLocalDate = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+
 async function downloadZip() {
   rebuildConvertedFiles();
   if (!convertedFiles.length) { alert('Нет готовых файлов'); return; }
@@ -905,7 +918,8 @@ async function downloadZip() {
   try {
     const zip = new JSZip();
     const taken = new Set();
-    for (const f of convertedFiles) zip.file(uniqueName(f.name, taken), f.blob);
+    const date = zipLocalDate();
+    for (const f of convertedFiles) zip.file(uniqueName(f.name, taken), f.blob, { date });
     const content = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
     downloadBlob(content, 'univerter_result.zip');
   } catch (err) { alert('Ошибка ZIP: ' + err.message); }
@@ -923,39 +937,75 @@ async function downloadAllSeparate() {
 }
 
 /* ============================================================
-   Сохранение в папку. Fallback без startIn.
-   localStorage — под try/catch (Safari private).
+   Сохранение в папку. В выбранной папке автоматически создаётся подпапка
+   Univerter_results — файлы не смешиваются с чужим содержимым; если выбрали
+   саму такую папку, пишем прямо в неё.
+   В браузере — showDirectoryPicker; в Electron его нет, поэтому папку выбирает
+   нативный диалог, а файлы пишет main-процесс (см. save-* в main.js).
    ============================================================ */
+const RESULTS_DIR = 'Univerter_results';
+
+async function resultsDir(picked) {
+  return picked.name.toLowerCase() === RESULTS_DIR.toLowerCase() ? picked : picked.getDirectoryHandle(RESULTS_DIR, { create: true });
+}
+
+/* Electron: минимальный «FileSystemDirectoryHandle» поверх IPC — запись не зависит от платформы.
+   main-процесс пишет только внутрь выбранной папки. */
+function electronDirHandle(name) {
+  const folder = window.univerterFolder;
+  const notFound = () => new DOMException('Файл не найден', 'NotFoundError');
+  return {
+    name,
+    async getDirectoryHandle(sub, { create } = {}) {
+      const r = await folder.saveDir(sub, !!create);
+      if (!r || !r.ok) throw notFound();
+      return electronDirHandle(sub);
+    },
+    async getFileHandle(file, { create } = {}) {
+      if (!create && !(await folder.saveHas(file))) throw notFound();
+      return { createWritable: async () => {
+        let data = null;
+        return {
+          write: async blob => { data = new Uint8Array(await blob.arrayBuffer()); },
+          close: async () => {
+            const r = await folder.saveWrite(file, data);
+            if (!r || !r.ok) throw new Error((r && r.error) || `Не удалось записать «${file}»`);
+          },
+        };
+      } };
+    },
+  };
+}
+
+/* Папка, которую выбрал пользователь; null — диалог закрыт без выбора. Fallback без startIn. */
+async function pickResultsDir() {
+  if (window.univerterFolder) {                                     // Electron
+    const r = await window.univerterFolder.pickSave();
+    return r && !r.canceled ? electronDirHandle(r.name) : null;
+  }
+  try { return await window.showDirectoryPicker({ mode: 'readwrite', startIn: 'downloads' }); }
+  catch (e) {
+    if (e.name === 'AbortError') return null;
+    try { return await window.showDirectoryPicker({ mode: 'readwrite' }); }
+    catch (e2) { if (e2.name === 'AbortError') return null; throw e2; }
+  }
+}
+
 async function saveAll() {
   rebuildConvertedFiles();
   if (!convertedFiles.length) { alert('Нет файлов'); return; }
 
-  if (!window.showDirectoryPicker) {
+  if (!window.univerterFolder && !window.showDirectoryPicker) {
     alert('Ваш браузер не поддерживает сохранение в папку.\n\nРекомендуем использовать Chrome, Edge или Opera.\n\nАльтернатива: скачать файлы в ZIP-архив.');
     if (confirm('Скачать ZIP-архив?')) await downloadZip();
     return;
   }
 
   try {
-    let showInstruction = true;
-    try { showInstruction = !localStorage.getItem('univerter_folder_hint_shown'); } catch (e) {}
-    if (showInstruction) {
-      alert('💡 Совет: создайте или выберите папку "Univerter_results"\n\nВ открывшемся диалоге:\n1. Нажмите "Новая папка" (или выберите существующую)\n2. Назовите её "Univerter_results"\n3. Нажмите "Выбрать"');
-      try { localStorage.setItem('univerter_folder_hint_shown', 'true'); } catch (e) {}
-    }
-
-    let dirHandle;
-    try {
-      dirHandle = await window.showDirectoryPicker({ mode: 'readwrite', startIn: 'downloads' });
-    } catch (e) {
-      if (e.name === 'AbortError') return;
-      try {
-        dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
-      } catch (e2) {
-        if (e2.name === 'AbortError') return;
-        throw e2;
-      }
-    }
+    const picked = await pickResultsDir();
+    if (!picked) return;                                           // диалог закрыт без выбора
+    const dirHandle = await resultsDir(picked);
+    const where = picked.name + (dirHandle === picked ? '' : '/' + RESULTS_DIR);
 
     const existing = [];
     for (const f of convertedFiles) {
@@ -983,7 +1033,7 @@ async function saveAll() {
       count++;
     }
 
-    alert(`✓ Сохранено файлов: ${count}\n\nПапка: ${dirHandle.name}`);
+    alert(`✓ Сохранено файлов: ${count}\n\nПапка: ${where}`);
 
   } catch (err) {
     if (err.name === 'AbortError') return;

@@ -528,8 +528,13 @@ defType('order', 'Приказ', 'приказ|распоряжен',
 defType('minutes', 'Протокол', 'протокол',
   [['протокол', 6], ['повестка\\s+дня', 4], ['слушали|постановили|решили', 3]], { numbered: true });
 defType('claim', 'Претензия', 'претензи', [['претензи', 7], ['требу(?:ю|ем)', 2]], { numbered: true });
-defType('letter', 'Письмо', 'письм|уведомлени',
-  [['с\\s+уважением', 3], ['уважаем[а-яё]*', 2], ['^^исх$$\\.?\\s*(?:№|no)', 3], ['уведомля(?:ем|ю)|уведомление', 4], ['письмо', 3]], { numbered: true });
+defType('letter', 'Письмо', 'письм',
+  [['с\\s+уважением', 3], ['^^уважаем', 6], ['уважаем[а-яё]*', 3], ['^^исх$$\\.?\\s*(?:№|no)', 3], ['письмо', 3]], { numbered: true });
+defType('decision', 'Постановление', 'постановлени',
+  [['^^постановление$$', 7], ['постановил(?:а|и)?', 7], ['постановляю', 7], ['руководствуясь\\s+ст', 4]], { numbered: true });
+defType('notice', 'Уведомление', 'сообщени|уведомлени',
+  [['сообщение', 6], ['уведомлени', 6], ['уведомля(?:ем|ю|ет|или)', 4], ['настоящим\\s*,?\\s*уведомля', 5], ['о\\s+чрезвычайном\\s+происшествии', 6]],
+  { numbered: true, sub: 'сообщени[ея]\\s+о\\s+[а-яё]{3,}(?:\\s+[а-яё]{4,})?' });
 defType('poa', 'Доверенность', 'доверенност', [['доверенность', 8], ['доверяю', 5]], { numbered: true, person: true });
 defType('resume', 'Резюме', 'резюме|^^cv$$|resume',
   [['резюме', 8], ['опыт\\s+работы', 4], ['образование', 2], ['(?:ключевые\\s+)?навыки', 2], ['curriculum\\s+vitae|^^resume$$|^^cv$$', 6], ['work\\s+experience|^^skills$$|^^education$$', 2]],
@@ -545,9 +550,9 @@ defType('instruction', 'Инструкция', 'инструкци|руково�
 defType('regulation', 'Положение', 'положени|регламент|политик|правила|policy',
   [['^^положение$$', 5], ['регламент', 6], ['политика', 5], ['правила', 3], ['^^policy$$', 5]],
   { sub: '(?:положение|регламент|политика|правила)\\s+(?:о|об|по)\\s+[а-яё]{3,}(?:\\s+[а-яё]{4,})?' });
-defType('report', 'Отчёт', 'отч[её]т|report|доклад|анализ',
-  [['отч[её]т', 5], ['^^report$$', 4], ['^^доклад$$', 4], ['анализ', 2]],
-  { sub: 'отч[её]т\\s+(?:о|об|по|за)\\s+[а-яё0-9]{2,}(?:\\s+[а-яё0-9]{3,})?' });
+defType('report', 'Отчёт', 'отч[её]т|report|доклад|анализ|рапорт|донесени',
+  [['отч[её]т', 5], ['^^report$$', 4], ['^^доклад$$', 4], ['анализ', 2], ['^^рапорт$$', 6], ['^^донесение', 6], ['докладыва(?:ю|ем)', 3]],
+  { numbered: true, sub: 'отч[её]т\\s+(?:о|об|по|за)\\s+[а-яё0-9]{2,}(?:\\s+[а-яё0-9]{3,})?|(?:рапорт|донесение)\\s+(?:о|об)\\s+[а-яё]{3,}(?:\\s+[а-яё]{4,})?(?:\\s+[а-яё]{4,})?' });
 defType('diploma', 'Сертификат', 'сертификат|диплом|свидетельств|удостоверени|certificate',
   [['сертификат', 6], ['диплом', 6], ['свидетельство', 6], ['удостоверение', 6], ['^^certificate$$', 5]],
   { numbered: true, person: true, sub: '(?:сертификат|диплом|свидетельство|удостоверение)(?:\\s+(?:о|об|на)\\s+[а-яё]{3,}(?:\\s+[а-яё]{4,})?)?' });
@@ -633,24 +638,29 @@ function extractPerson(text) {
    Заголовок: оценка строк начала текста (не бланк организации, не адрес, не «Утверждаю»)
    ============================================================ */
 const LETTERHEAD = /^(?:ооо|зао|пао|оао|ао|нко|муп|фгуп|тсж|ип)(?=[\s«"“])/i;
+const LETTERHEAD_BODY = /обществ\p{L}*\s+с\s+ограниченн|акционерн\p{L}*\s+обществ/iu;   // название организации, не документа
+/* Заголовок на самом деле — предложение («Настоящий протокол составлен…», «Протокол предъявлен…») */
+/* Заголовок на самом деле — предложение («Настоящий протокол составлен…», «Протокол предъявлен…»).
+   \b для кириллицы не работает (он знает только латиницу), поэтому граница слова — lookahead. */
+const SENTENCE_TITLE = /^(?:настоящ\p{L}*|данн\p{L}*|указанн\p{L}*|этот|эта|это)(?![\p{L}])|^\p{Lu}\p{Ll}+\s+\p{Ll}*(?:ен|ан|ет|ает|яет|ует|ил|ила|ило|ул|ула|али|или|тся|ться)(?![\p{L}])/iu;
 const ADDRESS = /(?:^|[\s,(])(?:г\.|ул\.|пр-?т|д\.\s*\d|оф\.|тел\.?|факс|инн|кпп|огрн|р\/с|бик|индекс)(?=[\s:.,]|$)|\+7|@|www\.|(?:^|\s)\d{6}(?=[\s,])/i;
 const ADDRESSEE = /^(?:утверждаю|утверждено|согласовано|приложение|генеральному|директору|руководителю|начальнику|кому|исх|вх|копия|в\s+(?:ооо|зао|пао|ао|администрацию|суд|налогов))/i;
 
-/* Скобки и кавычки в названии должны быть парными: «… (ООО «Наш Двор» → «…» */
+/* Скобки и кавычки в названии должны быть парными: «… (ООО «Наш Двор» → «…»; непарная скобка
+   в начале — подпись поля бланка («(подпись специалиста») → названия не остаётся */
 function balanceTitle(t) {
   for (const [o, cl] of [['(', ')'], ['«', '»'], ['[', ']']]) {
-    const no = t.split(o).length - 1, nc = t.split(cl).length - 1;
-    if (no > nc) t = t.slice(0, t.lastIndexOf(o));
-    else if (nc > no) t = t.slice(t.indexOf(cl) + 1);
+    while (t.split(o).length > t.split(cl).length) t = t.slice(0, t.lastIndexOf(o));
+    while (t.split(cl).length > t.split(o).length) t = t.slice(t.indexOf(cl) + 1);
   }
   t = t.replace(/\s+г\.\s*[А-ЯЁ][\p{L}-]+$/u, '');                                       // «… № 15 г. Москва» → без места подписания
   return t.replace(/^[\s.,;:–—\-_)»\]]+|[\s.,;:–—\-_(«\[]+$/g, '').trim();
 }
-/* Похоже ли на название документа (а не на обрывок предложения) */
+/* Похоже ли на название документа (а не на обрывок предложения или подпись поля бланка) */
 function isTitleLike(t) {
   const words = t.match(/\p{L}+/gu) || [];
   if (!words.length || words.length > 12 || !words.some(w => w.length >= 4)) return false;
-  if (!/^[\p{Lu}\d«"“(№]/u.test(t)) return false;
+  if (!/^[\p{Lu}\d«"“№]/u.test(t)) return false;                                         // «(подпись понятого)» — поле бланка, не название
   return (t.match(/,/g) || []).length <= 2;
 }
 
@@ -669,7 +679,14 @@ function pickHeading(text, meta, type) {
   const sc = scriptStats(text), cyrCtx = sc.cyr >= sc.lat;
   const lines = String(text).replace(/\r/g, '').split('\n').map(cleanLine)
     .map(l => stripDates(l).replace(/\s*(?:за\s+период|период|на\s+дату)\s*$/i, '').replace(/\s+г\.\s*[А-ЯЁ][\p{L}-]+\.?$/u, ''))   // без места подписания («… г. Москва»)
-    .filter(l => l && !isJunkLine(l)).slice(0, 25);
+    .filter(l => l && !isJunkLine(l)).slice(0, 25)
+    // OCR: заголовок из заглавных букв с одной ошибкой в регистре («соОБЩЕНИЕ») — всё равно заголовок
+    .map(l => {
+      if (!(meta && meta.ocr) || !STEM_AT_START.test(l)) return l;
+      const w = /^\p{L}+/u.exec(l);
+      if (!w || (w[0].match(/\p{Lu}/gu) || []).length < w[0].length * 0.6) return l;
+      return w[0][0].toUpperCase() + w[0].slice(1).toLowerCase() + l.slice(w[0].length);
+    });
   const cands = lines.map((line, i) => ({ line, i }));
   if (meta && meta.title) cands.unshift({ line: cleanLine(meta.title), i: -1, bonus: 3 });
   let best = null;
@@ -692,6 +709,7 @@ function pickHeading(text, meta, type) {
     const toks = line.split(/\s+/);
     if (toks.filter(x => cleanOcrToken(x, 100, 0, cyrCtx)).length / toks.length < 0.7) s -= 6;   // много «не слов» — шум распознавания
     if (/^(?:\p{Ll}|[,;:)\]]|\d+\s*[,)])/u.test(line)) s -= 5;                                  // обрывок предложения или номер пункта «9)»
+    if (/^\(/.test(line)) s -= 4;                                                             // подпись поля бланка: «(подпись)», «(Ф.И.О.)»
     if (/\.$/.test(line) && line.length > 50) s -= 3;
     const words = (line.match(/\p{L}+/gu) || []).length;
     if (!/\p{Ll}/u.test(line) && words <= 8 && (line.match(/\p{L}/gu) || []).length >= 4) s += 2;   // ЗАГЛАВНЫМИ
@@ -730,8 +748,8 @@ function headingSemantics(title, body, type, source) {
   const plausible = toks.filter(t => cleanOcrToken(t, 100, 0, cyrCtx)).length / toks.length;
   if (plausible < 0.8) return { ok: false, valid: false, score: 0, reasons: ['много «не слов»'] };
   const typeHit = !!(type && type.t.stem.test(title));
-  if (BOILER_HEAD.test(title) || LETTERHEAD.test(title) || (ADDRESS.test(title) && !typeHit)) return { ok: false, valid: false, score: 0, reasons: ['служебная строка, не заголовок'] };
-  if (!isTitleLike(title)) return { ok: false, valid: false, score: 0, reasons: ['не похоже на название'] };
+  if (BOILER_HEAD.test(title) || LETTERHEAD.test(title) || LETTERHEAD_BODY.test(title) || (ADDRESS.test(title) && !typeHit)) return { ok: false, valid: false, score: 0, typeHit, reasons: ['служебная строка, не заголовок'] };
+  if (!isTitleLike(title)) return { ok: false, valid: false, score: 0, typeHit, reasons: ['не похоже на название'] };
   const reasons = []; let score = 0;
   if (typeHit) { score += 3; reasons.push('соответствует типу документа'); }
   if (source === 'layout') { score += 2; reasons.push('заголовок по разметке страницы'); }
@@ -740,7 +758,7 @@ function headingSemantics(title, body, type, source) {
   const ov = cs.length ? cs.filter(s => bodyStems.has(s)).length / cs.length : 0;
   if (ov >= 0.34) { score += 2; reasons.push('слова заголовка есть в тексте'); } else if (ov > 0) score += 1;
   if (cs.length >= 2) { score += 1; reasons.push('несколько значимых слов'); }
-  return { ok: score >= 3, valid: true, score, reasons };
+  return { ok: score >= 3, valid: true, score, typeHit, reasons };
 }
 
 /* Главные темы документа: устойчивые сочетания значимых слов (в исходных формах — читаются как фрагмент текста) */
@@ -771,13 +789,18 @@ function topicPhrases(text) {
 function analyzeDocument(text, meta) {
   text = String(text || '').slice(0, DOC_TEXT_MAX);
   meta = meta || {};
+  // Текст получен распознаванием: ему верим, только если страница прошла языковую проверку.
+  // Слабые ветки имени (первая попавшаяся строка, «главная тема») для OCR закрыты: на обрывках
+  // и почерке они дают «(подпись понятого) (подпись понятого)» и «Внутреннем объёме пом» ×6.
+  const ocr = !!meta.ocr;
+  if (ocr && !meta.reliable) return null;
   if ((text.match(/\p{L}/gu) || []).length < 5 && !meta.title && !(meta.headings && meta.headings.length)) return null;
 
   text = text.split('\n').map(normalizeSpacing).join('\n');           // «С у м м ы» → «Суммы»
   const type = classifyDocument(text);
   const head = pickHeading(text, meta, type);
   const dateInfo = pickDocDate(text, type && type.t.key);
-  const number = type ? extractNumber(text, type) : '';
+  let number = type ? extractNumber(text, type) : '';
 
   // 1. Заголовок: кандидаты из разметки страницы / стилей документа и из строк начала текста; смысл проверяем
   const cands = [];
@@ -786,38 +809,84 @@ function analyzeDocument(text, meta) {
     if (t) cands.push({ title: t, source: 'layout' });
   }
   if (head) cands.push({ title: head.title, source: 'text' });
+  // OCR: в названии не должно быть псевдослов — кириллические слова проверяем русским словарём, латинские английским
+  const firstUnknownTitleWord = title => (title.match(/\p{L}{4,}/gu) || []).find(t =>
+    /[\u0400-\u04FF]/.test(t) ? !isKnownWord(t) : /[A-Za-z]/.test(t) ? !isKnownEnWord(t) : true);
+  const titleWordsKnown = title => !firstUnknownTitleWord(title);
+  // OCR: верим только заголовку, который узнаётся без догадок, — тип документа в начале или заголовок
+  // по разметке страницы, не предложение («Протокол предъявлен для ознакомления»). Испорченное слово
+  // отрезаем вместе с хвостом: «Сообщение о чрезвычайном ироисшествии» → «Сообщение». Возвращает название или ''.
+  const ocrHeading = hit => {
+    let title = hit.cnd.title;
+    const bad = firstUnknownTitleWord(title);
+    if (bad) title = title.slice(0, title.indexOf(bad));
+    const sem = hit.sem;
+    title = balanceTitle(title);
+    if (!title || !isTitleLike(title) || !(sem.typeHit || hit.cnd.source === 'layout')) return '';   // «000» после обрезки — не название
+    if (title.split(/\s+/).length > 8 || SENTENCE_TITLE.test(title)) return '';
+    if (hit.cnd.source !== 'layout' && !STEM_AT_START.test(title)) return '';
+    return title;
+  };
   let strong = null, medium = null, weak = null;
   for (const cnd of cands) {
     const sem = headingSemantics(cnd.title, text, type, cnd.source);
     const hit = { cnd, sem };
-    if (sem.ok && (!strong || sem.score > strong.sem.score)) strong = hit;
+    const title = sem.ok ? (ocr ? ocrHeading(hit) : cnd.title) : '';
+    if (title) { if (!strong || sem.score > strong.sem.score) strong = { cnd, sem, title }; }
     else if (sem.valid && sem.score >= 1 && (!medium || sem.score > medium.sem.score)) medium = hit;
     else if (sem.valid && !weak) weak = hit;
   }
 
   // 2. Собственный анализ содержания: тип документа и главная тема
-  const topics = topicPhrases(text);
+  const topics = ocr ? [] : topicPhrases(text);
   const topic = topics.length ? topics[0] : null;
 
   let base = '', how = '', topicForType = '';
-  if (strong) { base = strong.cnd.title; how = `смысл заголовка проверен: ${strong.sem.reasons.join(', ')}`; }
+  if (strong) { base = strong.title; how = `смысл заголовка проверен: ${strong.sem.reasons.join(', ')}`; }
   else if (type && type.confident) {
     base = typeLabel(type, text);
+    if (ocr && !titleWordsKnown(base)) base = type.t.label;                                // подтип распознан с ошибками — общее имя типа
     if (topic && !base.toLowerCase().includes(topic.phrase.split(' ')[0])) topicForType = topic.phrase;   // добавим, только если нет сторон/ФИО
     how = 'заголовок смыслом не подтверждён — название по анализу содержания';
   }
-  else if (medium) { base = medium.cnd.title; how = 'заголовок связан с текстом (подтверждение частичное)'; }
-  else if (topic && !type && topic.freq >= 2) { base = cap1(topic.phrase); how = 'тип не определён — название по главной теме текста'; }
-  else if (weak) { base = weak.cnd.title; how = 'по заголовку (смысловое подтверждение слабое)'; }
+  else if (!ocr && medium) { base = medium.cnd.title; how = 'заголовок связан с текстом (подтверждение частичное)'; }
+  else if (!ocr && topic && !type && topic.freq >= 2) { base = cap1(topic.phrase); how = 'тип не определён — название по главной теме текста'; }
+  else if (!ocr && weak) { base = weak.cnd.title; how = 'по заголовку (смысловое подтверждение слабое)'; }
   else return null;
 
   base = stripDates(base);
   if (!base) return null;
+  if (ocr) {
+    // «Донесение о пожаре №ь9 2» → «Донесение о пожаре»; «… № 6 У м» → «… № 6» (обрывок после обрезки по длине)
+    let parts = base.split(/\s+/);
+    const bad = parts.findIndex(t => /\p{L}/u.test(t) && /\d/u.test(t));
+    if (bad > 0) parts = parts.slice(0, bad);
+    while (parts.length > 1 && /^(?:[^\p{L}]*\p{L}[^\p{L}]*|о|об|по|от|для|в|на|к|с|со|и|или|при|за|про)$/u.test(parts[parts.length - 1])) parts.pop();
+    base = balanceTitle(parts.join(' '));
+    const sub = strong && type && type.t.sub && type.t.sub.exec(base);   // «СОГЛАСИЕ …» — берём подтип целиком, без хвоста
+    if (sub && sub.index === 0) base = cap1(sub[0].toLowerCase().replace(/\s+/g, ' ').trim());
+    if (!base) return null;
+  }
   const wc = s => (s.match(/\p{L}+/gu) || []).length;
+  // OCR: номер — только рядом с заголовком, в той же строке, что и слово типа, и начинается цифрой:
+  // «№ 25» из середины текста — номер помещения, а не документа; «№ь9» — не номер вовсе
+  if (ocr) {
+    number = '';
+    if (type) {
+      const head4 = text.split('\n').slice(0, 4);
+      for (let i = 0; i < head4.length && !number; i++) {
+        if (!type.t.stem.test(head4[i])) continue;
+        const next = head4[i + 1] || '';
+        const m = /(?:№|N[оo°]|No\.?|#)\s*(\d[\d\-.\/]*)/.exec(head4[i])   // «Договор аренды № 15» …
+              || (/^\s*№/.test(next) ? /№\s*(\d[\d\-.\/]*)/.exec(next) : null);   // … или «ДОГОВОР» и следом «№ 15»
+        if (m && !findDates(m[1]).length) number = m[1].replace(/[.\-\/]+$/, '').replace(/\//g, '-');
+      }
+    }
+  }
   if (number && type && type.t.numbered && !/[№#]|\d/.test(base)) base += ' № ' + number;
 
   let extra = '';                                    // стороны / ФИО — только к коротким названиям
-  if (type && wc(base) <= 4) {
+  if (!ocr && type && wc(base) <= 4) {
     if (type.t.person) extra = extractPerson(text);
     if (!extra && type.t.orgs) extra = extractParties(text).join(', ');
     if (extra) base += ' — ' + extra;
@@ -856,12 +925,14 @@ async function ocrTextFromCanvas(canvas, file) {
   const nameText = ocr.titleText != null ? ocr.titleText : (ocr.text || '');
   file._docText = nameText;
   file._docHeadings = ocr.headings || [];
+  file._docMeta = { ocr: true, reliable: !!(ocr.quality && ocr.quality.reliable) };   // имя по содержимому — только если тексту можно верить
   return nameText;
 }
 
-/* Текст для анализа: из кэша конвертации или заново (дёшево; OCR — только первая страница скана) */
+/* Текст для анализа: из кэша конвертации или заново (дёшево; OCR — только первая страница скана).
+   meta.ocr / meta.reliable — текст получен распознаванием и прошёл (не прошёл) языковую проверку. */
 async function getDocText(file, ext) {
-  if (file._docText && file._docText.trim().length >= 15) return { text: file._docText, meta: { headings: file._docHeadings || [] } };
+  if (file._docText && file._docText.trim().length >= 15) return { text: file._docText, meta: Object.assign({ headings: file._docHeadings || [] }, file._docMeta || {}) };
 
   if (['txt', 'md', 'markdown'].includes(ext)) {
     // Крупный файл читаем не целиком, но с тем же откатом на cp1251 — иначе
@@ -915,13 +986,13 @@ async function getDocText(file, ext) {
       }
       if (isTextReadable(text) && text.replace(/\s/g, '').length >= 20) return { text: text.slice(0, DOC_TEXT_MAX), meta: {} };   // есть текстовый слой — OCR не нужен
       const canvas = await renderPageAdaptive(pdf, 1, 1800);            // скан: только первая страница
-      try { return { text: await ocrTextFromCanvas(canvas, file), meta: { headings: file._docHeadings || [] } }; } finally { releaseCanvas(canvas); }
+      try { return { text: await ocrTextFromCanvas(canvas, file), meta: Object.assign({ headings: file._docHeadings || [] }, file._docMeta || {}) }; } finally { releaseCanvas(canvas); }
     } finally { try { pdf.destroy(); } catch (e) {} }
   }
 
   if (IMAGE_EXTS.includes(ext)) {
     const canvas = await loadImageToCanvas(file);
-    try { return { text: await ocrTextFromCanvas(canvas, file), meta: { headings: file._docHeadings || [] } }; } finally { releaseCanvas(canvas); }
+    try { return { text: await ocrTextFromCanvas(canvas, file), meta: Object.assign({ headings: file._docHeadings || [] }, file._docMeta || {}) }; } finally { releaseCanvas(canvas); }
   }
   return null;
 }
@@ -1389,6 +1460,21 @@ async function loadImageToCanvas(source) {
   return canvas;
 }
 
+/* Картинка для вставки в DOCX: длинную сторону ограничиваем maxSide — фото в 16 Мп в документе
+   нечитаемее не станет, а размер файла вырастет в разы. Исходный холст не трогаем. */
+function canvasForEmbed(src, maxSide) {
+  const w = src.width, h = src.height, k = Math.min(1, maxSide / Math.max(w, h));
+  if (k >= 1) return src;
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * k));
+  c.height = Math.max(1, Math.round(h * k));
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+
 /* ============================================================
    Качество распознавания: что считать надёжным текстом, а что — шумом.
    Рукописные вставки, штампы, фото и зернистость дают «мешанину» из случайных символов.
@@ -1401,6 +1487,134 @@ const KEEP_SHORT = new Set(['в', 'с', 'к', 'о', 'у', 'и', 'а', 'я', 'н�
 /* Сочетания, невозможные в русских словах: «жы», «чя», «ъ» не перед е/ё/ю/я, «ь» после гласной, 6+ согласных подряд */
 const RU_IMPOSSIBLE = /[жшчщ]ы|[чщ][яю]|ъ(?![еёюя])|(?:^|[^а-яё])ъ|[аеёиоуыэюяъь]ь|ъъ|[бвгджзклмнпрстфхцчшщ]{6,}/;
 const EDGE_PUNCT = /^[\s.,;:!?()«»"'“”„‘’—–\-/]+|[\s.,;:!?()«»"'“”„‘’—–\-/]+$/g;
+
+/* Встроенный словарь частых русских слов (словарная форма, окончание отбрасывается при сборке).
+   Нужен, чтобы отличать настоящий текст от ПСЕВДОСЛОВ: распознаватель превращает почерк в
+   правдоподобные слова («релепомотно», «Помациий») с той же уверенностью, что и печатный текст,
+   поэтому по уверенности их не отсеять. Словарь небольшой и не претендует на полноту: им
+   проверяют только строки, где ни одно из нескольких длинных слов не найдено вообще. */
+const RU_LEX_WORDS = [
+  'год месяц неделя день сутки час минута секунда время период срок момент начало конец середина продолжительность дата число сумма размер величина количество объем масса вес длина ширина высота глубина площадь протяженность уровень степень часть доля половина сторона направление линия граница предел восток запад север юг центр угол точка участок зона',
+  'страна государство регион область край район город поселок село деревня поселение улица проспект шоссе переулок дом здание сооружение строение корпус помещение комната квартира офис кабинет зал склад магазин цех завод фабрика станция объект территория этаж подвал чердак крыша стена пол потолок окно дверь вход выход проход ворота лестница коридор лифт фундамент основание каркас рама конструкция элемент деталь узел агрегат компонент покрытие слой поверхность',
+  'человек люди лицо гражданин ребенок дети мужчина женщина семья родитель отец мать муж жена сын дочь родственник фамилия имя отчество инициалы подпись печать штамп',
+  'документ бланк форма страница лист экземпляр копия оригинал архив дело материал папка опись журнал книга реестр регистрация запись номер квитанция чек накладная счет акт протокол постановление решение определение приказ распоряжение указ закон кодекс статья пункт раздел глава параграф приложение дополнение изменение согласование утверждение заявление обращение жалоба претензия иск ходатайство объяснение пояснение показание рапорт донесение сообщение доклад отчет справка выписка заключение экспертиза оценка договор контракт соглашение сделка оферта доверенность полномочие согласие уведомление извещение приглашение письмо ответ запрос требование предписание запрет разрешение лицензия свидетельство сертификат паспорт удостоверение виза анкета резюме автобиография характеристика рекомендация расписка обязательство гарантия',
+  'право обязанность ответственность свобода законность порядок правило норма условие режим контроль надзор проверка осмотр инспекция ревизия аудит мониторинг учет отчетность статистика власть управление орган учреждение организация предприятие общество компания фирма корпорация объединение союз ассоциация фонд бюджет программа проект план график смета расчет налог сбор пошлина платеж оплата стоимость цена тариф скидка деньги рубль валюта кредит заем долг задолженность прибыль доход расход убыток ущерб вред страхование полис премия взнос выплата компенсация возмещение',
+  'работа труд должность профессия специальность квалификация опыт стаж образование обучение инструкция навык знание умение руководитель директор начальник заведующий управляющий заместитель помощник советник специалист эксперт инженер техник мастер рабочий служащий сотрудник работник персонал кадры коллектив отдел департамент отделение сектор подразделение служба комиссия комитет министерство ведомство агентство администрация правительство дума суд прокуратура полиция следствие дознание следователь дознаватель прокурор судья адвокат нотариус пристав понятой свидетель потерпевший обвиняемый подозреваемый ответчик истец заявитель представитель участник арендатор арендодатель поставщик подрядчик заказчик покупатель продавец клиент пациент потребитель производитель собственник владелец пользователь',
+  'имущество собственность владение пользование распоряжение аренда наем дарение наследство завещание купля продажа поставка перевозка хранение ремонт строительство монтаж обслуживание эксплуатация износ амортизация транспорт автомобиль машина механизм оборудование техника аппарат прибор устройство установка инструмент приспособление система сеть коммуникация электроснабжение электричество провод кабель освещение отопление вентиляция водоснабжение канализация газ топливо вещество материал сырье продукция товар груз багаж посылка упаковка тара контейнер',
+  'жизнь здоровье безопасность охрана защита опасность риск угроза травма смерть помощь спасение эвакуация пожар возгорание горение огонь пламя дым тление очаг воспламенение взрыв авария катастрофа происшествие затопление обрушение разрушение повреждение деформация коррозия вода огнетушитель гидрант ствол рукав шланг насос снаряжение расчет караул дежурство смена выезд прибытие локализация ликвидация тушение разведка',
+  'причина обстоятельство факт событие случай последствие результат итог следствие вывод версия предположение мнение выбор цель задача функция назначение роль значение смысл сущность содержание вид тип категория класс группа род марка модель образец единица состояние положение качество свойство характеристика признак показатель параметр критерий стандарт информация сведения данные новость известие утверждение вопрос проблема тема предмет субъект отношение связь взаимодействие влияние воздействие изменение развитие процесс этап стадия фаза шаг действие поступок поведение деятельность мероприятие операция процедура последовательность метод способ путь вариант возможность основание повод источник ресурс запас резерв потенциал эффект эффективность польза выгода интерес',
+  'являться становиться считаться называться представлять составлять образовывать формировать создавать строить делать производить изготовлять выполнять исполнять осуществлять реализовывать проводить вести заниматься работать трудиться служить действовать функционировать эксплуатировать использовать применять пользоваться употреблять расходовать тратить затрачивать получать приобретать брать доставать извлекать забирать принимать доставлять привозить перевозить транспортировать перемещать переносить отправлять посылать направлять передавать отдавать сдавать выдавать предоставлять присылать входить поступать приходить прибывать приезжать возвращаться возвращать уходить уезжать покидать начинать приступать продолжать возобновлять завершать заканчивать прекращать останавливать приостанавливать откладывать отменять аннулировать расторгать заключать подписывать оформлять регистрировать учитывать вносить записывать фиксировать отмечать указывать обозначать определять устанавливать выявлять обнаруживать находить уточнять проверять контролировать наблюдать следить осматривать исследовать изучать анализировать рассматривать оценивать сравнивать сопоставлять измерять взвешивать считать подсчитывать рассчитывать вычислять давать присваивать назначать утверждать согласовывать одобрять разрешать позволять запрещать препятствовать ограничивать обязывать требовать запрашивать просить обращаться подавать предъявлять доказывать подтверждать опровергать свидетельствовать показывать демонстрировать описывать излагать сообщать информировать уведомлять извещать оповещать предупреждать объявлять публиковать распространять пересылать отвечать реагировать влиять менять модифицировать преобразовывать улучшать совершенствовать повышать увеличивать снижать уменьшать сокращать экономить беречь оберегать обеспечивать гарантировать нести соблюдать нарушать соответствовать противоречить отличаться различаться совпадать подходить годиться включать содержать состоять заключаться относиться принадлежать касаться затрагивать интересоваться увлекаться любить уважать ценить доверять верить надеяться ожидать предвидеть предполагать допускать исключать устранять удалять убирать очищать мыть стирать сушить нагревать охлаждать кипятить топить греть освещать светить гореть тлеть воспламеняться взрываться разрушаться повреждаться ломаться отказывать находиться располагаться размещаться лежать стоять висеть происходить случаться возникать появляться формироваться развиваться расти расширяться исчезать пропадать прекращаться заканчиваться погибать умирать уничтожать сгорать выгорать загораться возгораться тушить локализовать ликвидировать спасать эвакуировать выводить выносить помогать оказывать звонить докладывать рапортовать доносить выяснять',
+  'настоящий данный текущий предыдущий следующий последний первый второй третий указанный установленный выявленный обнаруженный проведенный примененный использованный полученный составленный подписанный зарегистрированный утвержденный согласованный оформленный выданный принятый переданный поврежденный уничтоженный сгоревший обгоревший разрушенный деформированный неисправный исправный надлежащий правильный верный точный полный неполный пустой свободный занятый закрытый открытый запертый целый новый старый молодой ранний поздний быстрый медленный большой маленький крупный мелкий небольшой значительный существенный важный главный основной второстепенный дополнительный вспомогательный общий отдельный частный конкретный определенный известный неизвестный скрытый явный очевидный возможный невозможный необходимый обязательный желательный допустимый разрешенный запрещенный законный незаконный виновный ответственный должностной служебный рабочий выходной праздничный учебный производственный технологический технический электрический газовый тепловой противопожарный аварийный опасный безопасный вредный ядовитый горючий взрывоопасный жилой нежилой административный бытовой хозяйственный подсобный складской офисный торговый коммерческий государственный муниципальный региональный федеральный местный городской сельский областной русский зарубежный иностранный международный внутренний внешний входной выходной верхний нижний левый правый средний центральный боковой передний задний северный южный восточный западный прямой ровный плоский объемный твердый мягкий жидкий газообразный сухой мокрый влажный горячий холодный теплый светлый темный белый черный красный синий зеленый желтый серый коричневый металлический деревянный бетонный кирпичный стеклянный пластиковый бумажный картонный письменный устный печатный рукописный электронный официальный неофициальный личный публичный конфиденциальный материальный физический юридический финансовый экономический тяжелый легкий серьезный подобный аналогичный одинаковый различный разный иной прочий остальной любой каждый некоторый соответствующий самостоятельный',
+  'место средство состав участие явление телефон факс почта сайт реквизиты преступление источник обращение старший младший лейтенант капитан майор полковник генерал генеральный представитель округ просьба профилактика чрезвычайный обстановка фиксировать иллюстрация таблица резолюция технология обследование доверительный полис устав судимость'
+].join(' ');
+/* Основа: отбрасываем -ться/-ть/-ся и конечные гласные («обстановка» → «обстановк», «получить» → «получ»). */
+const lexStem = w => w.replace(/(?:ться|ть|ся|сь|й)$/, '').replace(/[аеёиоуыэюя]+$/, '').replace(/ё/g, 'е');
+const RU_LEX = new Map();                                            // первые 3 буквы основы → основы словаря
+for (const w of RU_LEX_WORDS.split(/\s+/)) {
+  const s = lexStem(w);
+  if (s.length < 3) continue;
+  const k = s.slice(0, 3);
+  if (!RU_LEX.has(k)) RU_LEX.set(k, []);
+  if (!RU_LEX.get(k).includes(s)) RU_LEX.get(k).push(s);
+}
+
+/* Слово знакомо словарю: служебное, аббревиатура или слово на основе из словаря с окончанием.
+   Последняя буква основы может отличаться («является» ← «являться»), за основой — не больше
+   7 букв окончания («соответствии»). Короткие основы («год», «акт») узнаём только в коротких
+   словах, иначе «год» вытащит любое «год…». */
+function isKnownWord(tok) {
+  const raw = String(tok == null ? '' : tok);
+  const w = raw.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я]/g, '');
+  if (w.length < 4) return true;
+  if (STOP_RU.has(w) || STOP_EN.has(w) || CAPS_ABBR.has(w)) return true;
+  if (!/[а-я]/.test(w)) return true;                                 // не кириллица — русским словарём не судим
+  if (/^[А-ЯЁA-Z]{2,5}$/.test(raw.replace(/[^\p{L}]/gu, ''))) return true;   // УПК, ООО, BMW
+  const base = x => x.replace(/(?:ся|сь|ть|ти|й)$/, '').replace(/[аеиоуыэюя]+$/, '');
+  const onStem = c => {
+    const list = RU_LEX.get(c.slice(0, 3)) || [];
+    return list.some(s => {
+      let i = 0;
+      while (i < c.length && i < s.length && c[i] === s[i]) i++;
+      const tail = c.length - i;                                     // letters beyond the matched part of the stem
+      const maxTail = s.length <= 4 ? 3 : 7;                         // «год» → «года», but not «годование»
+      return (i === s.length && tail <= maxTail && c.length >= s.length - 3)
+          || (s.length >= 6 && i === s.length - 1 && tail <= 3 && c.length >= s.length - 3);   // «является» ← «являться»
+    });
+  };
+  const c = base(w);
+  if (onStem(c)) return true;
+  const un = c.replace(/^(?:пере|при|про|пред|под|раз|роз|воз|из|ис|вы|на|за|по|до|об|от|со|у|о)/, '');
+  return un.length >= 4 && onStem(un);                               // «сделал» → «делал»
+}
+
+/* Английский — тот же приём: частые слова + окончание (-s, -ed, -ing, -ly…). Ими судим страницу,
+   где нет ни одного знакомого русского слова: почерк распознаватель часто превращает в латинские псевдослова. */
+const EN_LEX = new Set([
+  'time year day month week hour minute date number amount total sum part place',
+  'point case fact example kind sort type way method form level stage step process',
+  'result effect change difference work job task business company firm organization institution agency office',
+  'department service system program project plan order rule law regulation policy standard requirement document',
+  'record report letter notice message statement request application agreement contract invoice receipt account payment',
+  'budget cost price value rate tax profit loss income expense fund asset property material',
+  'product goods customer client user owner manager director employee worker staff people person child',
+  'man woman family member partner supplier address administration article authority bank benefit bill board',
+  'building car care center century chairman charge chief city class committee community conference contact',
+  'council country county court cover culture cup current data decision design development door duty',
+  'education effort energy engineering environment equipment estate event evidence exchange experience father fee figure',
+  'fire food foot force foundation free friend future game girl glass government group growth',
+  'health help history home house housing idea image improvement increase industry injury instruction insurance',
+  'intent interest investment issue joint journal judge jury justice key knowledge lab lawyer leadership',
+  'life light line link list literature love machine magazine management market marriage matter measure',
+  'meeting memory metal model money motion name nation nature need news note object observation',
+  'officer opinion outcome page party patient percent performance piece politics population position power practice',
+  'presence president pressure quality question radio reader reality reason reference region relationship religion research',
+  'resource response revenue right river road role room sale sample scale school science section',
+  'security series shape share side site situation society son source space state status structure',
+  'stock story stress student study style subject success support table teacher teaching technology television',
+  'term test theory thing thought today topic town trade traffic training treatment trial use',
+  'vehicle war watch water weight west window word world writer action activity area body',
+  'book camera direction east field ground hand head hospital hotel human husband instrument intention',
+  'length local north oil operation original painting perhaps picture prefer press problem production professor',
+  'protection public purpose reading responsibility station , also just only own same such very',
+  'too can could may might must shall should will would about above across after',
+  'against along among around because before behind below beneath beside between beyond during except',
+  'inside outside toward through under until upon within without new old good bad high',
+  'low big small large little long short early late hard easy strong weak wrong',
+  'young great important private major general special common normal possible necessary national international federal',
+  'official financial economic legal political social cultural technical industrial commercial environmental safe dangerous full',
+  'empty open closed busy available useful allow answer apply ask become believe bring build',
+  'buy carry check choose clear close cold complete consider continue control cook count create',
+  'cut decide develop die disappear discover draw dream drive drop earn eat explain explore',
+  'fall fill find finish fly follow forget gain get give go grow happen hate',
+  'hear hide hit hold hope hurt imagine improve include introduce invent invite join jump',
+  'keep kick kill know land last laugh lay lead learn leave lend let lie',
+  'like listen live look lose make manage mark mean meet miss move offer pass',
+  'pay play pour prepare pull push put raise reach read realize receive reduce remain',
+  'remember repeat reply require rest return ride ring rise run save say search see',
+  'sell send serve set shake shine shoot show shout sing sit sleep smile speak',
+  'spell spend stand start stay steal stop succeed suggest swim take talk teach tell',
+  'think throw touch travel try turn understand visit vote wait walk want wave wear',
+  'win wish wonder write'
+].join(' ').split(/\s+/));
+function isKnownEnWord(tok) {
+  const raw = String(tok == null ? '' : tok);
+  const w = raw.toLowerCase().replace(/[^a-z']/g, '').replace(/'/g, '');
+  if (w.length < 4) return true;
+  if (STOP_EN.has(w)) return true;
+  if (/^[A-Z]{2,5}$/.test(raw.replace(/[^A-Za-z]/g, ''))) return true;
+  const stem = w.replace(/(?:'s|s|es|ed|ing|ly|er|est|ion|ions|al|ity|ment)$/, '');
+  return EN_LEX.has(w) || (stem.length >= 3 && (EN_LEX.has(stem) || EN_LEX.has(stem.slice(0, -1))));
+}
+/* Служебные слова прочих языков: если страница на них похожа, русским и английским словарём её не судим —
+   иначе французская или украинская страница ждала бы та же участь, что и псевдослова.
+   FX_WORDS — языки латиницей (сравниваем без диакритики), FX_CYR — буквы кириллицы вне русского алфавита. */
+const FX_WORDS = new Set(('de la le et les des est une dans pour que sur avec pas au par en du ce il elle ils sont cette son sa ses ne plus mais comme'
+  + ' der die das und mit fur von den dem des ein eine nicht ist auf zu bei durch um uber als wie nach vor seit'
+  + ' el los del se por un una para con no su al lo como mas pero sus di che per della sono nel si da anche gli o do dos das em'
+  + ' van het een voor op zijn niet nie na jest przez jako i w ta do ze sa ale od czy'
+  + ' ve bir bu icin ile olarak daha cok').split(/\s+/));
+const FX_CYR = new Set('іїєґўјљњћђџ'.split(''));
+const stripDiacritics = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '');
 
 function scriptStats(s) {
   let cyr = 0, lat = 0;
@@ -1572,7 +1786,50 @@ function formatIndraResult(res) {
   let cyrN = 0, latN = 0;                                             // алфавит документа — по уверенным строкам
   for (const l of lines) if (l.conf >= CONFIG.ocrLineMinConf) { const s = scriptStats(l.text); cyrN += s.cyr; latN += s.lat; }
   const cyrContext = cyrN > 0 && cyrN >= latN;
+  const pageCyr = cyrN + latN > 0 && cyrContext, pageLatin = cyrN + latN > 0 && !cyrContext;
 
+  /* Языковая проверка. Псевдослова, в которые распознаватель превращает почерк и обрезки строк,
+     приходят с той же уверенностью, что и печатный текст, — по уверенности их не отсеять.
+     Язык страницы узнаём по знакомым словам каждого словаря (псевдослова не знакомы никому), а не
+     по числу букв: бланк с русскими подписями и почерком, прочитанным латиницей, — русская страница. */
+  const foreignWord = t => [...t].some(ch => /\p{L}/u.test(ch) && !/[A-Za-z\u0400-\u04FF]/.test(ch));
+  if (pageCyr || pageLatin) {                                        // тайские, арабские… буквы на странице латиницей/кириллицей — шум
+    for (const l of lines) l.text = l.text.split(' ').filter(t => !foreignWord(t)).join(' ');
+  }
+  const bare = t => t.toLowerCase().replace(/[^a-zа-яёіїєґўјљњћђџ]/g, '');
+  const rawToks = lines.flatMap(l => l.text.split(' '));
+  const toks = rawToks.map(bare);
+  const knownRu = toks.filter(t => /^[а-яё]+$/.test(t) && t.length >= 4 && isKnownWord(t)).length;
+  const knownEn = toks.filter(t => /^[a-z]+$/.test(t) && t.length >= 4 && isKnownEnWord(t)).length;
+  const fxEvidence = toks.filter(t => t.length >= 2 && FX_WORDS.has(stripDiacritics(t))).length;   // служебные слова языков латиницей
+  const foreignCyr = toks.filter(t => [...t].some(ch => FX_CYR.has(ch))).length;             // слова с буквами вне русского алфавита
+  const diacritics = rawToks.filter(t => /[àáâãäåèéêëìíîïòóôõöùúûüýÿñçšžřčťďňůěĺŕķģżźćłąęśğış]/i.test(t)).length;
+  const otherLang = (fxEvidence >= 3 && fxEvidence >= Math.max(knownRu, knownEn))      // французский, немецкий, испанский…
+                 || (foreignCyr >= 3 && foreignCyr >= knownRu)                          // украинский, сербский…
+                 || (diacritics >= 3 && diacritics >= Math.max(knownRu, knownEn));     // чешский, польский, румынский…
+  let mode;                                                          // каким словарём судим строки
+  if (otherLang) mode = 'other';                                     // другой язык — не судим
+  else if (knownRu >= 2 && knownRu >= knownEn) mode = 'ru';
+  else if (knownEn >= 3) mode = 'en';
+  else mode = cyrN >= latN ? 'ru' : 'en';                            // ни одного знакомого слова: страница почти наверняка из псевдослов
+  const ruPage = mode === 'ru' || (mode === 'other' && cyrContext);                    // «русская» = по знакомым словам, не по буквам
+  const lineIsNoise = l => {
+    const s = scriptStats(l.text);
+    if (ruPage && s.lat >= 6 && s.lat >= s.cyr * 4 && !/@|https?:|www\./i.test(l.text)) return true;   // латиница на русской странице
+    if (!ruPage && s.cyr >= 6 && s.cyr >= s.lat * 4) return true;                                     // кириллица на странице латиницей
+    if (mode === 'other') return false;
+    // 3+ слова от 5 букв — и ни одного настоящего. Короткие служебные («и», «в», «this») не в счёт:
+    // в строке из псевдослов они случаются, а настоящую строку вытягивает именно длинное слово.
+    // Словарь невелик: строке, в которой распознаватель уверен (перекошенные строки он читает с
+    // уверенностью ниже 93), верим и без словаря — но не на странице, сплошь состоящей из псевдослов
+    if (l.conf >= CONFIG.ocrDictMinConf && !pseudoPage) return false;
+    const long = l.text.split(' ').map(bare).filter(t => t.length >= 5 && (mode === 'ru' ? /^[а-яё]+$/ : /^[a-z]+$/).test(t));
+    return long.length >= 3 && !long.some(mode === 'ru' ? isKnownWord : isKnownEnWord);
+  };
+  // страница из одних псевдослов: длинных слов не меньше десятка и почти ни одного знакомого —
+  // тогда словарь судит и те строки, в которых распознаватель уверен
+  const pageToks = toks.filter(t => t.length >= 4 && (mode === 'ru' ? /^[а-яё]+$/ : /^[a-z]+$/).test(t));
+  const pseudoPage = mode !== 'other' && pageToks.length >= 12 && knownRu + knownEn <= 0.1 * pageToks.length;
   const blocks = (res.blocks || []).map(b => ({ label: String(b.label || ''), box: normalizeBox(b.bbox) })).filter(b => b.box);
   const blockOf = l => {
     const cx = (l.box[0] + l.box[2]) / 2, cy = (l.box[1] + l.box[3]) / 2;
@@ -1589,25 +1846,50 @@ function formatIndraResult(res) {
     return { text: kept.join(' '), n: kept.length, weight: letters + digits * 0.5 };
   };
 
-  const items = lines.map(l => {
+  const items = lines.filter(l => l.text).map(l => {
     const bi = blockOf(l);
-    return { l, block: bi, label: bi >= 0 ? blocks[bi].label : '', lo: cleanLine(l, CONFIG.ocrLineMinConf), hi: cleanLine(l, CONFIG.ocrTitleMinConf) };
+    return { l, block: bi, label: bi >= 0 ? blocks[bi].label : '', lo: cleanLine(l, CONFIG.ocrLineMinConf), hi: cleanLine(l, CONFIG.ocrTitleMinConf), drop: lineIsNoise(l) };
   });
 
-  let goodWords = 0, weight = 0, totalWords = 0, confSum = 0, confN = 0;
+  let goodWords = 0, weight = 0, totalWords = 0, confSum = 0, confN = 0, totalWeight = 0;
+  const detectedLines = items.filter(it => (it.l.text.match(/\p{L}/gu) || []).length >= 3).length;
   for (const it of items) {
     totalWords += it.l.text.split(' ').length;
-    if (it.lo) { goodWords += it.lo.n; weight += it.lo.weight; confSum += it.l.conf; confN++; }
+    if (!it.lo) continue;
+    totalWeight += it.lo.weight;
+    if (it.drop) continue;
+    goodWords += it.lo.n; weight += it.lo.weight; confSum += it.l.conf; confN++;
   }
-  const quality = { goodWords, totalWords, weight, avgConf: confN ? confSum / confN : 0,
-                    useful: goodWords >= CONFIG.ocrUsefulMinWords && weight >= CONFIG.ocrUsefulMinLetters };
+  // Надёжность — доля текста, пережившая языковую проверку. На странице с почерком она мала:
+  // тогда распознанным текстом не пользуемся (в DOCX идёт сама страница, имя — по шаблону).
+  // Обрезок фото узнаём по строкам, доходящим до края картинки. Одного касания мало — так выглядит
+  // и скан, обрезанный вплотную к тексту; нужен ещё признак среза: слово у края, которого нет в словаре.
+  const W = Number(res.width) || 0;
+  const textItems = items.filter(it => (it.l.text.match(/\p{L}/gu) || []).length >= 3);
+  const atEdge = b => W > 0 && b[0] >= -W * 0.02 && b[2] <= W * 1.02 && (b[0] <= W * 0.02 || b[2] >= W * 0.98);   // рамки вне картинки — не край
+  const edgeItems = textItems.filter(it => atEdge(it.l.box));
+  const edgeShare = textItems.length ? edgeItems.length / textItems.length : 0;
+  const knownWord = mode === 'ru' ? isKnownWord : isKnownEnWord;
+  const longWord = t => { const w = bare(t); return w.length >= 4 && (mode === 'ru' ? /^[а-яё]+$/ : /^[a-z]+$/).test(w); };
+  const cut = edgeItems.filter(it => {
+    const toks = it.l.text.split(' ').filter(Boolean), b = it.l.box;
+    if (!toks.length || mode === 'other') return false;
+    if (b[0] <= W * 0.02 && longWord(toks[0]) && !knownWord(toks[0])) return true;
+    return b[2] >= W * 0.98 && longWord(toks[toks.length - 1]) && !knownWord(toks[toks.length - 1]);
+  }).length;
+  const cutShare = edgeItems.length ? cut / edgeItems.length : 0;
+  const cropped = edgeShare >= CONFIG.ocrCroppedEdgeShare && cutShare >= CONFIG.ocrCroppedCutShare;
+  const keptShare = totalWeight ? weight / totalWeight : 0;
+  const quality = { mode, goodWords, totalWords, weight, avgConf: confN ? confSum / confN : 0, detectedLines, keptShare, edgeShare, cutShare, cropped,
+                    useful: goodWords >= CONFIG.ocrUsefulMinWords && weight >= CONFIG.ocrUsefulMinLetters,
+                    reliable: !cropped && weight >= CONFIG.ocrReliableMinLetters && keptShare >= CONFIG.ocrReliableShare };
 
   const isHeader = label => /^(?:section-header|title)$/i.test(label);
   const isRunning = label => /^page-(?:header|footer)$/i.test(label);       // колонтитулы и номера страниц — не содержимое
   const assemble = (pick, marks) => {
     const out = []; let lastBlock = null;
     for (const it of items) {
-      const t = it[pick] && it[pick].text;
+      const t = !it.drop && it[pick] && it[pick].text;
       if (!t || isRunning(it.label)) continue;
       if (lastBlock !== null && it.block !== lastBlock) out.push('');
       lastBlock = it.block;
@@ -1619,14 +1901,14 @@ function formatIndraResult(res) {
   const headings = [];                                                 // настоящие заголовки по разметке страницы
   let cur = null;
   for (const it of items) {
-    if (isHeader(it.label) && it.hi) {
+    if (!it.drop && isHeader(it.label) && it.hi) {
       if (cur && cur.block === it.block) cur.text += ' ' + it.hi.text; else { cur = { block: it.block, text: it.hi.text }; headings.push(cur); }
     }
   }
 
   const wordLines = [];                                                // слова для невидимого текстового слоя PDF
   for (const it of items) {
-    if (!it.lo || isRunning(it.label)) continue;
+    if (!it.lo || it.drop || isRunning(it.label)) continue;
     const toks = it.l.text.split(' '), [x0, y0, x1, y1] = it.l.box;
     const total = toks.reduce((n, t) => n + t.length + 1, 0) - 1 || 1;
     let off = 0; const row = [];
@@ -1639,7 +1921,59 @@ function formatIndraResult(res) {
     if (row.length) wordLines.push(row);
   }
 
-  return { text: assemble('lo', true), titleText: assemble('hi', false), headings: headings.map(h => h.text), wordLines, quality };
+  /* Макет страницы для DOCX: строки в порядке чтения с рамками, блоки Indra, расчерченные таблицы.
+     Токены здесь чистятся мягче, чем в тексте для MD и имени: коды, латиница и короткие слова нужны
+     для воссоздания структуры, а псевдослова отсекает построчная проверка. */
+  const layoutToken = (t, conf) => {
+    t = String(t == null ? '' : t).trim();
+    if (!t) return '';
+    let core = t.replace(EDGE_PUNCT, '');
+    if (!/[\p{L}\d]/u.test(core)) return /[«»()№]|\d/.test(core) ? t : '';
+    if (conf < CONFIG.ocrLineMinConf) return '';
+    const st = scriptStats(core);
+    if (st.cyr && st.lat && st.cyr >= st.lat) t = t.replace(core, core.replace(/[A-Za-z]/g, c => LAT_LIKE[c] || c));
+    return t;
+  };
+  const litems = (res.lines || []).map((l, i) => {
+    const conf = Number.isFinite(Number(l.conf)) ? Number(l.conf) : 100;
+    let text = l.text ? normalizeSpacing(String(l.text)) : '';
+    if (pageCyr || pageLatin) text = text.split(' ').filter(t => !foreignWord(t)).join(' ');
+    const box = normalizeBox(l.box);
+    return { i, box, conf, ang: Number(l.ang) || 0, ih: Number(l.ih) || 0, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1,
+             text: box ? text.split(' ').map(t => layoutToken(t, conf)).filter(Boolean).join(' ') : '' };
+  });
+  for (const it of litems) it.drop = !it.text || (it.t == null && lineIsNoise(it));
+  const inBox = (c, box) => c && c[0] >= box[0] && c[0] <= box[2] && c[1] >= box[1] && c[1] <= box[3];
+  const centre = it => it.box ? [(it.box[0] + it.box[2]) / 2, (it.box[1] + it.box[3]) / 2] : null;
+  const layoutBlocks = [];
+  let cursor = 0, prevBlock = -1;
+  for (const b of (res.blocks || [])) {
+    const box = normalizeBox(b.bbox);
+    if (!box) continue;
+    const label = String(b.label || ''), idx = [];
+    const adopt = it => { it.block = layoutBlocks.length; it.label = label; idx.push(it.i); };
+    if (!/^picture$/i.test(label)) {
+      // строка, разделённая надвое уже после разметки блоков (детектор слил две строки), лежит в рамке предыдущего блока
+      while (prevBlock >= 0 && cursor < litems.length && inBox(centre(litems[cursor]), layoutBlocks[prevBlock].box) && !inBox(centre(litems[cursor]), box)) {
+        const extra = litems[cursor];
+        extra.block = prevBlock; extra.label = layoutBlocks[prevBlock].label;
+        if (layoutBlocks[prevBlock].items[layoutBlocks[prevBlock].items.length - 1] !== extra.i) layoutBlocks[prevBlock].items.push(extra.i);
+        cursor++;
+      }
+      // блоки делят порядок чтения на идущие подряд строки: их столько же, сколько строк в тексте блока
+      for (let k = Math.max(1, String(b.text || '').split('\n').length); k > 0 && cursor < litems.length; k--, cursor++) adopt(litems[cursor]);
+      prevBlock = layoutBlocks.length;
+    }
+    layoutBlocks.push({ label, box, items: idx });
+  }
+  for (const it of litems) if (it.block < 0 && it.box) {       // счёт строк разошёлся: строка относится к блоку, в рамку которого попадает её центр
+    layoutBlocks.forEach((b, bi) => { if (inBox(centre(it), b.box)) { it.block = bi; it.label = b.label; if (b.items[b.items.length - 1] !== it.i) b.items.push(it.i); } });
+  }
+
+  const layout = { width: Number(res.width) || 0, height: Number(res.height) || 0, items: litems, blocks: layoutBlocks,
+                   pictures: (res.pictures || []).map(normalizeBox).filter(Boolean), tables: layoutTables(res.tables, litems) };
+
+  return { text: assemble('lo', true), titleText: assemble('hi', false), headings: headings.map(h => h.text), wordLines, quality, layout };
 }
 
 /* Распознавание изображения: отправляем в Indra, получаем очищенный текст, заголовки, рамки; страница выпрямлена сервером */
@@ -1657,7 +1991,7 @@ async function ocrCanvas(sourceCanvas, onProgress) {
     report(100, 'Готово');
     return { text: st.text, confidence: st.quality.avgConf, angle: res.rotation || 0,
              wordLines: st.wordLines, quality: st.quality, titleText: st.titleText, headings: st.headings,
-             canvas: display, width: display.width, height: display.height };
+             layout: st.layout, canvas: display, width: display.width, height: display.height };
   } catch (e) {
     if (display !== sourceCanvas) releaseCanvas(display);
     throw e;
@@ -1722,32 +2056,34 @@ async function extractPageText(page) {
 
 async function renderPageAdaptive(pdf, pageNum, targetMaxSize = CONFIG.renderTargetPx) {
   const page = await pdf.getPage(pageNum);
+  try { return await renderPageCanvas(page, targetMaxSize); } finally { page.cleanup(); }
+}
+
+async function renderPageCanvas(page, targetMaxSize = CONFIG.renderTargetPx) {
+  const base = page.getViewport({ scale: 1 });
+  const maxSide = Math.max(base.width, base.height) || 1;
+  let scale = clamp(targetMaxSize / maxSide, 0.4, 4);
+  let viewport = page.getViewport({ scale });
+
+  const limit = Math.min(
+    CONFIG.maxCanvasSide / Math.max(viewport.width, viewport.height),
+    Math.sqrt(CONFIG.maxCanvasArea / (viewport.width * viewport.height))
+  );
+  if (limit < 1) { scale *= limit; viewport = page.getViewport({ scale }); }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(viewport.width));
+  canvas.height = Math.max(1, Math.floor(viewport.height));
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
   try {
-    const base = page.getViewport({ scale: 1 });
-    const maxSide = Math.max(base.width, base.height) || 1;
-    let scale = clamp(targetMaxSize / maxSide, 0.4, 4);
-    let viewport = page.getViewport({ scale });
-
-    const limit = Math.min(
-      CONFIG.maxCanvasSide / Math.max(viewport.width, viewport.height),
-      Math.sqrt(CONFIG.maxCanvasArea / (viewport.width * viewport.height))
-    );
-    if (limit < 1) { scale *= limit; viewport = page.getViewport({ scale }); }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    try {
-      await page.render({ canvasContext: ctx, viewport, background: '#ffffff' }).promise;
-      return canvas;
-    } catch (e) {                       // иначе полный бэкенг canvas ждёт GC (до ~50 МБ на страницу)
-      releaseCanvas(canvas);
-      throw e;
-    }
-  } finally { page.cleanup(); }
+    await page.render({ canvasContext: ctx, viewport, background: '#ffffff' }).promise;
+    return canvas;
+  } catch (e) {                       // иначе полный бэкенг canvas ждёт GC (до ~50 МБ на страницу)
+    releaseCanvas(canvas);
+    throw e;
+  }
 }
 
 async function processPdfPageRobust(pdf, pageNum, index, total) {
@@ -1765,7 +2101,7 @@ async function processPdfPageRobust(pdf, pageNum, index, total) {
       const ocr = await ocrCanvas(canvas);
       attempts.push({ method: label, success: true, confidence: ocr.confidence });
       if (ocr.canvas !== canvas) releaseCanvas(canvas);
-      return { text: ocr.text, canvas: ocr.canvas, wordLines: ocr.wordLines, angle: ocr.angle, quality: ocr.quality, titleText: ocr.titleText, headings: ocr.headings, attempts };
+      return { text: ocr.text, canvas: ocr.canvas, wordLines: ocr.wordLines, angle: ocr.angle, quality: ocr.quality, titleText: ocr.titleText, headings: ocr.headings, layout: ocr.layout, attempts };
     } catch (err) {
       if (canvas) releaseCanvas(canvas);
       attempts.push({ method: label, success: false, error: err.message });
@@ -1791,17 +2127,25 @@ async function processPdfPageRobust(pdf, pageNum, index, total) {
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const DOCX_SECT = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>';
 
-async function createSimpleDocx(text) {
-  requireLib(typeof JSZip !== 'undefined', 'JSZip');
-  const paragraphs = String(text || '').replace(/\r\n?/g, '\n').split('\n').map(line => {
+/* Абзацы текста для DOCX («## …» — заголовок). breakBefore — текст начинается с новой страницы (идёт после картинки страницы) */
+function docxTextParagraphs(text, breakBefore) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const first = lines.findIndex(l => l.trim());
+  return lines.map((line, i) => {
     if (!line.trim()) return '<w:p/>';
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const content = heading ? heading[2] : line;
     const size = heading ? Math.max(24, 40 - heading[1].length * 4) : 22;
     const bold = heading ? '<w:b/>' : '';
-    return `<w:p><w:pPr><w:spacing w:after="80"/></w:pPr><w:r><w:rPr>${bold}<w:sz w:val="${size}"/></w:rPr>` +
+    const pb = breakBefore && i === first ? '<w:pageBreakBefore/>' : '';
+    return `<w:p><w:pPr>${pb}<w:spacing w:after="80"/></w:pPr><w:r><w:rPr>${bold}<w:sz w:val="${size}"/></w:rPr>` +
            `<w:t xml:space="preserve">${xmlEscape(content)}</w:t></w:r></w:p>`;
   }).join('');
+}
+
+async function createSimpleDocx(text) {
+  requireLib(typeof JSZip !== 'undefined', 'JSZip');
+  const paragraphs = docxTextParagraphs(text, false);
 
   const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}${DOCX_SECT}</w:body></w:document>`;
@@ -1831,7 +2175,9 @@ async function createSimpleDocx(text) {
   return zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'DEFLATE' });
 }
 
-async function createDocxFromImages(images, baseName) {
+/* DOCX из страниц-картинок (скан, фото документа). text — распознанный текст: он идёт отдельными
+   страницами ПОСЛЕ картинки, чтобы документ всегда показывал оригинал, даже если распознавание ошиблось */
+async function createDocxFromImages(images, baseName, text) {
   requireLib(typeof JSZip !== 'undefined', 'JSZip');
   const zip = new JSZip();
   const media = zip.folder('word').folder('media');
@@ -1870,6 +2216,7 @@ async function createDocxFromImages(images, baseName) {
       `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
       `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
   });
+  if (text && String(text).trim()) body += docxTextParagraphs(text, files.length > 0);
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
@@ -1905,6 +2252,561 @@ async function createDocxFromImages(images, baseName) {
   zip.folder('word').file('document.xml', documentXml);
   zip.folder('word').file('styles.xml', stylesXml);
   zip.folder('word').folder('_rels').file('document.xml.rels', wordRels);
+  return zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'DEFLATE' });
+}
+
+/* ============================================================
+   DOCX по макету распознанной страницы (фото документа, скан)
+
+   Структура снимается с рамок строк и блоков Indra: абзацы — с выравниванием, отступами,
+   кеглем и интервалами, заголовки — стилями, расчерченные таблицы — таблицами Word,
+   колонтитулы — настоящими колонтитулами. Исходная картинка страницы не вставляется.
+   ============================================================ */
+const LAYOUT_RUNNING = /^page-(header|footer)$/i;
+const LAYOUT_LIST_MARK = /^\s*(?:[•\-–▪◦*·→]|\(?\d{1,3}[.)]|\(?[a-zA-Zа-яёА-ЯЁ][.)])(\s|$)/;
+const LAYOUT_NUMERIC = /^[\s=\-−±]*\d[\d\s.,]*(?:[€₽$%]|руб\.?|м²|кг|шт\.?)?[\s.]*$/i;
+const DOCX_TEXT_W = 11906 - 2268;              // полоса набора A4 при полях 2 см, твипы
+
+/* Строки одного абзаца → текст. Перенос по дефису: если слово без дефиса словарю знакомо («кото-» + «рый»),
+   дефис снимается; сложное слово («пожарно-» + «технический») дефис сохраняет */
+function joinLayoutLines(texts) {
+  let out = '';
+  for (const raw of texts) {
+    const t = raw.trim();
+    if (!t) continue;
+    const tail = /(\S+)-$/.exec(out), head = /^\S+/.exec(t);
+    if (out && tail && head && /^[a-zа-яё\d]/.test(head[0])) {
+      out += isLexWord((tail[1].slice(0, -1) + head[0]).toLowerCase().replace(/[^a-zа-яё]/g, '')) ? '' : '-';
+      out += t;
+    } else out = out ? out + ' ' + t : t;
+  }
+  return out;
+}
+
+/* Строгое «слово знакомо словарю»: основа совпадает (хвост ≤ 3 букв) — для решения по дефису на конце строки */
+function isLexWord(w) {
+  if (!w) return false;
+  if (/[а-я]/.test(w)) {
+    const c = w.replace(/ё/g, 'е').replace(/(?:ся|сь|ть|ти|й)$/, '').replace(/[аеиоуыэюя]+$/, '');
+    return (RU_LEX.get(c.slice(0, 3)) || []).some(s => c === s || (c.startsWith(s) && c.length - s.length <= 3 && c.length >= s.length - 1));
+  }
+  return EN_LEX.has(w);
+}
+
+/* Расчерчённые таблицы из ответа движка: клетки ссылаются на строки макета по их номеру */
+function layoutTables(raw, items) {
+  const get = typeof items.get === 'function' ? k => items.get(k) : k => items[k];
+  return (raw || []).map(t => ({ bbox: normalizeBox(t.bbox), cols: t.cols || [], boxed: !!t.boxed,
+    rows: (t.rows || []).map(r => ({ h: Number(r.h) || 0, thick: !!r.thick,
+      cells: (r.cells || []).map(c => ({ c: c.c, span: c.span || 1, items: (c.lines || []).map(get).filter(x => x && x.box) })) })) })).filter(t => t.bbox);
+}
+
+/* Макет страницы → поток элементов: {header, footer, flow, landscape, ptPerPx}
+   flow: абзацы {kind:'p'}, таблицы {kind:'table'}, рисунки {kind:'img'} в порядке чтения */
+function buildPageFlow(layout) {
+  const W = layout.width || 1, H = layout.height || 0;
+  const exact = !!layout.exact;                      // текстовый слой PDF: геометрия точная, кегль и начертание известны
+  const items = layout.items || [], tables = layout.tables || [];
+  const live = it => it && it.box && !it.drop && it.text;
+  const body = items.filter(it => live(it) && (it.block < 0 || !LAYOUT_RUNNING.test(it.label)));
+  const hasTable = tables.some(t => t.rows.some(r => r.cells.length));
+  if (!body.length && !hasTable) return null;
+  const median = a => { const s = a.filter(v => v > 0).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; };
+  const ihs = body.filter(it => it.t == null && !/^table$/i.test(it.label)).map(it => it.ih);
+  const medIh = median(ihs) || median(body.map(it => it.ih)) || median(body.map(it => it.box[3] - it.box[1])) || 30;
+  let cx0 = body.length ? Math.min(...body.map(it => it.box[0])) : Infinity;
+  let cx1 = body.length ? Math.max(...body.map(it => it.box[2])) : -Infinity;
+  for (const t of tables) if (t.rows.some(r => r.cells.length)) { cx0 = Math.min(cx0, t.bbox[0]); cx1 = Math.max(cx1, t.bbox[2]); }
+  if (!Number.isFinite(cx0)) { cx0 = 0; cx1 = W; }
+  const contentW = Math.max(1, cx1 - cx0);
+  const ptPerPx = Math.min(CONFIG.ocrBodyPt / medIh, DOCX_TEXT_W / 20 / contentW);   // кегль текста ↔ медиальная высота чернила
+  const tw = px => Math.round(px * ptPerPx * 20);
+  const spread = a => a.length ? Math.max(...a) - Math.min(...a) : 0;
+  const alignmentOf = its => {
+    const n = its.length, tol = exact ? 0.012 * W : 0.02 * W;
+    const centers = its.map(it => (it.box[0] + it.box[2]) / 2), rights = its.map(it => it.box[2]), lefts = its.map(it => it.box[0]);
+    const width = spread(lefts.concat(rights));
+    if (n >= (exact ? 2 : 3) && spread(rights.slice(0, -1)) <= tol && spread(lefts) <= tol && width >= 0.8 * contentW) return 'justify';
+    if (n >= 2 && spread(centers) <= tol && width < 0.9 * contentW) return 'center';
+    if (n === 1 && width < 0.6 * contentW && Math.abs(centers[0] - (cx0 + cx1) / 2) <= 0.04 * W) return 'center';
+    if (n >= 2 && spread(rights) <= tol && spread(lefts) > 0.05 * W) return 'right';
+    return 'left';
+  };
+  const textOf = its => its.map(it => it.text).join('');
+  const capsOf = its => { const t = textOf(its); return !/[a-zа-яё]/.test(t) && (t.match(/[A-ZА-ЯЁ]/g) || []).length >= 4; };
+  const pitchOf = its => { const tops = its.map(it => it.box[1]); return its.length >= 2 ? median(tops.slice(1).map((t, i) => t - tops[i])) : 0; };
+  /* Кегль: рамка изогнутой строки выше её шрифта, поэтому высота чернила ограничена шагом строк
+     (шрифт не бывает выше шага), а всё приводится к основному тексту — шагу многострочных абзацев.
+     У текстового слоя кегль известен точно — берём его */
+  let refPx = 0;
+  const sizeOf = (its, role) => {
+    const em = exact ? median(its.map(it => it.em)) : 0;
+    const ih = median(its.map(it => it.ih)) || median(its.map(it => it.box[3] - it.box[1])) || medIh;
+    const pitch = pitchOf(its) || its.pitch || ih * 1.3;
+    const px = em ? em * 0.8 : Math.min(ih * 1.1, pitch / 1.15);
+    let r = px / (refPx || medIh);
+    if (!exact) {                     // высота рамки шумит на ±20%: близкий к тексту кегль — это текст;
+      if (r >= 0.8 && r <= 1.25) r = 1;                   // одиночная строка с высокой рамкой — обычно изгиб или подпись рядом, а не крупный шрифт
+      if (its.length === 1 && role === 'body') r = Math.min(r, 1.35);
+    }
+    if (role === 'h' || role === 'title') r = Math.max(r, 1);
+    return Math.max(6, Math.min(36, Math.round(CONFIG.ocrBodyPt * Math.min(1.8, Math.max(0.7, r)) * (exact ? 1 : capsOf(its) ? 1.12 : 1) * 2) / 2));
+  };
+  const flagged = (its, f) => { let a = 0, n = 0; for (const it of its) { n += it.text.length; if (it[f]) a += it.text.length; } return n > 0 && a * 10 >= n * 9; };
+  const paraSpec = (its, label) => {
+    const pitch = pitchOf(its);
+    const align = alignmentOf(its), left = Math.min(...its.map(it => it.box[0]));
+    const role = /^section-header$/i.test(label) ? 'h' : /^title$/i.test(label) ? 'title' : /^caption$/i.test(label) ? 'caption' : /^footnote$/i.test(label) ? 'note' : 'body';
+    const text = joinLayoutLines(its.map(it => it.text));
+    return { kind: 'p', label, role, text, align, size: sizeOf(its), top: Math.min(...its.map(it => it.box[1])), bottom: Math.max(...its.map(it => it.box[3])), items: its,
+             bold: role === 'h' || role === 'title' || (exact ? flagged(its, 'bold') : role === 'body' && its.length === 1 && text.length <= 80 && capsOf(its)),
+             italic: role === 'caption' || role === 'note' || (exact && flagged(its, 'italic')),
+             left: align === 'left' ? tw(left - cx0) : 0, first: align === 'left' ? tw(its[0].box[0] - left) : 0,
+             line: pitch ? Math.round(pitch * ptPerPx * 20) : 0, before: 0, after: 0 };
+  };
+  const listParas = its => {
+    const groups = [];
+    for (const it of its) { if (!groups.length || LAYOUT_LIST_MARK.test(it.text)) groups.push([it]); else groups[groups.length - 1].push(it); }
+    return groups.map(g => {
+      const p = paraSpec(g, 'List-Group');
+      p.role = 'list';
+      if (g.length > 1) {                                  // висячий отступ: строки списка начинаются под текстом, а не под маркером
+        const hang = median(g.slice(1).map(it => it.box[0])) || g[0].box[0];
+        p.align = 'left'; p.left = tw(hang - cx0); p.first = tw(g[0].box[0] - hang);
+      }
+      return p;
+    });
+  };
+  const tableEl = t => ({ kind: 'table', bbox: t.bbox, top: t.bbox[1], bottom: t.bbox[3], left: tw(t.bbox[0] - cx0), width: tw(t.bbox[2] - t.bbox[0]),
+    table: { cols: t.cols, boxed: t.boxed, rows: t.rows.map(r => ({ h: r.h, thick: r.thick, cells: (r.cells.length ? r.cells : [{ c: 0, span: t.cols.length, items: [] }]).map(c => {
+      const its = c.items.filter(live);
+      return { c: c.c, span: c.span || 1, items: its, text: its.length ? joinLayoutLines(its.map(it => it.text)) : '',
+               numeric: its.length > 0 && its.every(it => LAYOUT_NUMERIC.test(it.text)), size: its.length ? sizeOf(its) : CONFIG.ocrBodyPt,
+               bold: exact && its.length > 0 && its.every(it => it.bold) };
+    }) })) } });
+
+  const flow = [], header = [], footer = [], emitted = new Set();
+  for (const b of (layout.blocks || [])) {
+    let its = (b.items || []).map(k => items[k]).filter(live);
+    if (/^picture$/i.test(b.label)) { flow.push({ kind: 'img', box: b.box, top: b.box[1], bottom: b.box[3] }); continue; }
+    if (!its.length) continue;
+    if (LAYOUT_RUNNING.test(b.label)) { (/header$/i.test(b.label) ? header : footer).push(paraSpec(its, b.label)); continue; }
+    const inTable = its.filter(it => it.t != null);
+    if (inTable.length && inTable.length >= its.length * 0.5) {   // блок таблицы: таблица целиком, остаток строк — абзацем
+      for (const ti of [...new Set(inTable.map(it => it.t))].sort((a, b) => a - b)) {
+        if (!emitted.has(ti) && tables[ti]) { emitted.add(ti); flow.push(tableEl(tables[ti])); }
+      }
+      its = its.filter(it => it.t == null);
+      if (!its.length) continue;
+    }
+    if (/^list-group$/i.test(b.label)) flow.push(...listParas(its));
+    else flow.push(paraSpec(its, b.label));
+  }
+  tables.forEach((t, ti) => { if (!emitted.has(ti) && t.rows.some(r => r.cells.length)) flow.push(tableEl(t)); });
+  for (const pic of (layout.pictures || [])) {              // рисунок — перед первым элементом ниже его центра, с общим горизонталям перекрытием
+    const cy = (pic[1] + pic[3]) / 2;
+    let at = flow.length;
+    for (let i = 0; i < flow.length; i++) if (flow[i].top > cy && Math.min(flow[i].right || Infinity, pic[2]) >= Math.max(flow[i].leftPx || 0, pic[0])) { at = i; break; }
+    flow.splice(at, 0, { kind: 'img', box: pic, top: pic[1], bottom: pic[3] });
+  }
+
+  const merged = exact ? flow.slice() : [];
+  // абзац, разорванный на блоки (у перекошенных строк Indra не связывает строки в блок): строки одной ширины с
+  // нормальным шагом, предыдущая доведена до края — это один абзац; заголовки и подписи сливаются по тесноте
+  const g0 = median(flow.filter(e => e.kind === 'p' && e.items.length >= 2).map(e => median(e.items.slice(1).map((it, i) => it.box[1] - e.items[i].box[3])))) || 0.3 * medIh;
+  if (!exact) {
+    for (const el of flow) {
+      const prev = merged[merged.length - 1];
+      let join = false;
+      if (prev && prev.kind === 'p' && el.kind === 'p') {
+        const gap = el.top - prev.bottom, last = prev.items[prev.items.length - 1], first = el.items[0];
+        const sameColumn = Math.abs(first.box[0] - prev.items[0].box[0]) <= 0.04 * W || Math.abs(first.box[0] - last.box[0]) <= 0.04 * W;
+        if (prev.role === 'body' && el.role === 'body' && prev.align === el.align && Math.abs(prev.size - el.size) <= 1 && gap <= 1.3 * (g0 + medIh) && sameColumn
+            && (last.box[2] >= cx1 - 0.08 * contentW || /^[a-zа-яё,;)]/.test(el.text))) join = true;
+        else if (prev.role === el.role && el.role !== 'body' && el.role !== 'list' && gap <= 0.9 * medIh && first.box[2] > last.box[0] && first.box[0] < last.box[2]) join = true;
+      }
+      if (join) merged[merged.length - 1] = paraSpec(prev.items.concat(el.items), el.label);
+      else merged.push(el);
+    }
+    // короткая строка без точки в конце, похожая на название (Indra не всегда узнаёт в ней заголовок) — подзаголовок
+    merged.forEach(el => {
+      const t = (el.text || '').trim();
+      if (el.kind === 'p' && el.role === 'body' && el.items.length === 1 && !LAYOUT_LIST_MARK.test(t) && t.length <= 70
+          && el.items[0].box[2] - el.items[0].box[0] < 0.6 * contentW && !/[.!?;…:]$/.test(t) && isTitleLike(t)) {
+        el.role = 'h'; el.bold = true;
+      }
+    });
+  }
+  // цифры номера страницы, стоящие столбиком (номер подписан вдоль края), — одна строка
+  const joinStacked = paras => {
+    const out = [];
+    for (const p of paras) {
+      const last = out[out.length - 1];
+      if (last && [...last.text].length === 1 && [...p.text].length === 1 && Math.abs(last.left - p.left) <= 300 && p.top - last.bottom < 0.8 * medIh) { last.text += p.text; last.bottom = p.bottom; }
+      else out.push(p);
+    }
+    return out;
+  };
+  // основной текст — по шагу строк многострочных абзацев; затем кегли и интервалы (просвет сверх обычного межстрочного)
+  if (!exact) {
+    const refPitch = median(merged.filter(e => e.kind === 'p' && e.role === 'body' && e.items.length >= 3 && alignmentOf(e.items) !== 'center').map(e => pitchOf(e.items)));
+    if (refPitch) refPx = refPitch / 1.3;
+    merged.forEach((el, i) => {               // одиночной строке шаг дают соседи: шрифт не выше расстояния до соседней строки
+      if (el.kind !== 'p' || el.items.length !== 1) return;
+      const prev = merged[i - 1], next = merged[i + 1];
+      const far = 2.2 * (refPitch || 2.5 * medIh);
+      const d = [prev && prev.items && prev.items.length ? el.top - prev.items[prev.items.length - 1].box[1] : 0,
+                 next && next.items && next.items.length ? next.items[0].box[1] - el.top : 0].filter(v => v > 0.6 * medIh && v <= far);
+      if (d.length) el.items.pitch = Math.min(...d);
+    });
+    if (refPx) for (const el of merged) {
+      if (el.kind === 'p') el.size = sizeOf(el.items, el.role);
+      else if (el.kind === 'table') for (const r of el.table.rows) for (const c of r.cells) if (c.items.length) c.size = sizeOf(c.items, 'cell');
+      if (el.kind === 'img') el.size = CONFIG.ocrBodyPt;
+    }
+    if (refPx) for (const p of header.concat(footer)) p.size = sizeOf(p.items, 'cell');
+  }
+  const headerBottom = header.length ? Math.max(...header.map(p => p.bottom)) : 0;
+  merged.forEach((el, i) => {
+    const box0 = el.box || el.bbox || el.items[0].box;
+    el.leftPx = el.items ? Math.min(...el.items.map(it => it.box[0])) : box0[0];
+    el.right = el.items ? Math.max(...el.items.map(it => it.box[2])) : box0[2];
+    if (el.kind === 'img') { el.left = tw(el.box[0] - cx0); el.width = tw(el.box[2] - el.box[0]); }
+    const prev = merged[i - 1];
+    el.before = prev ? tw(Math.max(0, el.top - prev.bottom - g0))
+                     : (headerBottom ? Math.min(4000, Math.max(0, tw(el.top - headerBottom) - 600)) : 0);
+    if (el.kind === 'table') el.before = Math.max(el.before, 60);
+  });
+  return { header: joinStacked(header), footer: joinStacked(footer), flow: merged, landscape: W > H, ptPerPx, width: W, height: H };
+}
+
+/* Поток текстовых страниц PDF (текстовый слой) в тех же элементах: строка — абзац, «## …» — заголовок */
+function textPageFlow(text) {
+  const flow = String(text || '').split('\n').filter(l => l.trim()).map(line => {
+    const h = /^#{1,6}\s+(.*)$/.exec(line);
+    return { kind: 'p', role: h ? 'h' : 'body', text: h ? h[1] : line, align: 'left', size: h ? 12 : CONFIG.ocrBodyPt, bold: !!h, italic: false,
+             left: 0, first: 0, line: 0, before: 0, after: h ? 120 : 60, top: 0, bottom: 0, items: [] };
+  });
+  return flow.length ? { header: [], footer: [], flow, landscape: false, ptPerPx: 0.4 } : null;
+}
+
+/* Рисунки вырезаем из страницы, пока её холст жив: страницы не нужно держать в памяти до сборки DOCX */
+function cutPictures(flow, canvas) {
+  if (!flow || !canvas) return flow;
+  for (const el of flow.flow) {
+    if (el.kind !== 'img' || !el.box) continue;
+    const x = Math.round(el.box[0]), y = Math.round(el.box[1]);
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.min(canvas.width - x, Math.round(el.box[2]) - x));
+    c.height = Math.max(1, Math.min(canvas.height - y, Math.round(el.box[3]) - y));
+    if (x < 0 || y < 0 || c.width < 3 || c.height < 3) { el.skip = true; continue; }
+    c.getContext('2d').drawImage(canvas, x, y, c.width, c.height, 0, 0, c.width, c.height);
+    el.img = c;
+  }
+  return flow;
+}
+
+/* Колонтитул повторяется от страницы к странице: строка у верхнего или нижнего края, одинаковая (цифры не в счёт)
+   не менее чем на половине страниц, — колонтитул, даже если на этой странице его не узнали */
+function unifyRunning(layouts) {
+  const pages = layouts.filter(Boolean);
+  if (pages.length < 2) return;
+  const need = Math.max(2, Math.ceil(pages.length / 2)), seen = {};
+  for (const L of pages) {
+    const H = L.height || 1;
+    for (const it of L.items || []) {
+      if (!it.text || !it.box) continue;
+      const cy = (it.box[1] + it.box[3]) / 2;
+      const zone = cy < 0.14 * H ? 'Page-Header' : cy > 0.86 * H ? 'Page-Footer' : null;
+      if (zone) (seen[zone + '|' + it.text.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim()] = seen[zone + '|' + it.text.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim()] || []).push([L, it, zone]);
+    }
+  }
+  for (const key of Object.keys(seen)) {
+    const hits = seen[key];
+    if (new Set(hits.map(h => h[0])).size < need) continue;
+    for (const [L, it, zone] of hits) it.label = zone;
+  }
+  for (const L of pages) {                  // блок, где колонтитул смешался с текстом, делится: колонтитул — отдельным блоком
+    const out = [];
+    for (const b of L.blocks || []) {
+      const run = (b.items || []).map(k => L.items[k]).filter(it => it && LAYOUT_RUNNING.test(it.label));
+      if (!run.length || run.length === b.items.length) { if (run.length) b.label = run[0].label; out.push(b); continue; }
+      const rest = b.items.filter(k => !run.includes(L.items[k]));
+      if (rest.length) out.push({ label: b.label, box: b.box, items: rest });
+      out.push({ label: run[0].label, box: b.box, items: run.map(it => it.i) });
+    }
+    L.blocks = out;
+  }
+}
+
+/* Фрагменты текстового слоя страницы PDF: [x0, x1, базовая, кегль, флаги (1 — полужирный, 2 — курсив), текст] в пунктах */
+async function pdfTextFrags(page) {
+  const tc = await page.getTextContent();
+  const vp = page.getViewport({ scale: 1 });
+  const T = pdfjsLib.Util;
+  const out = [];
+  const fontOf = name => {
+    try { const f = page.commonObjs && page.commonObjs.has(name) ? page.commonObjs.get(name) : null; return f ? ((f.bold || f.black ? 1 : 0) | (f.italic ? 2 : 0)) : 0; } catch (e) { return 0; }
+  };
+  const push = (str, m, width, em, fl) => {
+    str = String(str == null ? '' : str).replace(/\s+/g, ' ');
+    if (!str.trim()) return;
+    const adv = Math.hypot(m[0], m[1]) || 1, up = Math.hypot(m[2], m[3]) || em || 10;
+    const dx = m[0] / adv * width, dy = m[1] / adv * width, ux = m[2] / up * up, uy = m[3] / up * up;
+    const xs = [m[4], m[4] + dx, m[4] + ux, m[4] + dx + ux], ys = [m[5], m[5] + dy, m[5] + uy, m[5] + dy + uy];
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const e = Math.abs(m[1]) > 0.2 * adv ? Math.max(em || up, (y1 - y0) / 0.97) : (em || up);   // повёрнутый текст: рамка выше кегля — приводим к рамке строки
+    out.push([x0, x1, Math.abs(m[1]) > 0.2 * adv ? y0 + 0.75 * e : m[5], e, fl, str]);
+  };
+  for (const it of tc.items) {
+    if (typeof it.str !== 'string') continue;
+    const st = tc.styles && tc.styles[it.fontName];
+    const fl = st && (st.fontWeight != null || st.fontStyle != null)
+      ? (st.fontWeight === 'bold' || st.fontWeight === '900' ? 1 : 0) | (st.fontStyle === 'italic' ? 2 : 0) : fontOf(it.fontName);
+    push(it.str, T.transform(vp.transform, it.transform), it.dir === 'rtl' ? -it.width : it.width, it.height, fl);
+  }
+  try {                                     // значения полей форм живут в аннотациях, не в потоке содержимого
+    for (const a of await page.getAnnotations()) {
+      if (a.subtype !== 'Widget' || typeof a.fieldValue !== 'string' || !a.fieldValue.trim()) continue;
+      const r = vp.convertToViewportRectangle(a.rect), h = Math.abs(r[3] - r[1]);
+      const em = a.fontSize > 0 ? a.fontSize : 0.7 * h;
+      push(a.fieldValue, [1, 0, 0, 1, Math.min(r[0], r[2]) + 0.15 * em, Math.max(r[1], r[3]) - (h - em) / 2 - 0.22 * em], 0.55 * em * a.fieldValue.length, em, 0);
+    }
+  } catch (e) { /* аннотации необязательны */ }
+  return out;
+}
+
+/* Строка без движка: фрагменты одной базовой линии с просветом не шире кегля — в порядке сверху вниз */
+function layoutFromFrags(frags, k, canvas) {
+  const fs = frags.map(f => [f[0] * k, f[1] * k, f[2] * k, f[3] * k, f[4], f[5]]).sort((a, b) => a[2] - b[2] || a[0] - b[0]);
+  const lines = [];
+  for (const f of fs) {
+    const L = lines[lines.length - 1];
+    if (L && Math.abs(L.yb - f[2]) <= 0.4 * Math.max(f[3], L.em) && f[0] - L.x1 <= 1.2 * f[3] && f[0] - L.x1 >= -0.3 * f[3]) {
+      L.x1 = Math.max(L.x1, f[1]); L.parts.push(f);
+    } else lines.push({ x0: f[0], x1: f[1], yb: f[2], em: f[3], parts: [f] });
+  }
+  const items = lines.map((L, i) => { const em = Math.max(...L.parts.map(p => p[3])); return { i, box: [L.x0, L.yb - 0.75 * em, L.x1, L.yb + 0.22 * em], conf: 100, ang: 0, ih: 0.8 * em, em,
+    bold: L.parts.every(p => p[4] & 1), italic: L.parts.some(p => p[4] & 2), t: null, label: '', block: i, drop: false, text: L.parts.map(p => p[5].trim()).join(' ') }; });
+  items.sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  return { width: canvas.width, height: canvas.height, items, tables: [], pictures: [], exact: false,
+           blocks: items.map((it, i) => ({ label: '', box: it.box.slice(), items: [it.i] })).sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]) };
+}
+
+function layoutFromTextLayer(res, canvas) {
+  const byIndex = new Map();
+  (res.lines || []).forEach((l, i) => { const box = normalizeBox(l.box); if (box) byIndex.set(i, { i, box, conf: 100, ang: 0, ih: 0.8 * (Number(l.em) || 0), em: Number(l.em) || 0,
+    bold: !!l.bold, italic: !!l.italic, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, drop: !l.text, text: String(l.text || '') }); });
+  const litems = [...byIndex.values()];
+  const blocks = (res.blocks || []).map(b => { const box = normalizeBox(b.bbox); return box ? { label: String(b.label || ''), box, items: (b.lines || []).filter(k => byIndex.has(k)) } : null; }).filter(Boolean);
+  blocks.forEach((b, bi) => b.items.forEach(k => { byIndex.get(k).block = bi; byIndex.get(k).label = b.label; }));
+  return { width: canvas.width, height: canvas.height, items: litems, blocks, tables: layoutTables(res.tables, byIndex), pictures: (res.pictures || []).map(normalizeBox).filter(Boolean), exact: true };
+}
+
+async function engineLayout(canvas, frags) {
+  const res = await rejectOnStop(fetchAbortable(`${helperInfo.url}/layout`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image: canvas.toDataURL('image/jpeg', 0.88), frags }) }, CONFIG.ocrPageTimeout, 'макет'));
+  let j = null;
+  try { j = await res.json(); } catch (e) { /* не JSON */ }
+  if (!res.ok || !j || !j.ok) throw new Error((j && j.error) || `макет: HTTP ${res.status}`);
+  return j;
+}
+
+/* Страница текстового PDF → {layout, canvas}: строки собирает движок (он же находит на растре линейки
+   таблиц и рисунки), абзацы, заголовки и списки — по геометрии строк. Без движка — строки построчно */
+async function pdfPageLayout(page) {
+  const frags = await pdfTextFrags(page);
+  if (!frags.length) return null;
+  const canvas = await renderPageCanvas(page, CONFIG.textPageRenderPx);
+  try {
+    const vp = page.getViewport({ scale: 1 }), k = canvas.width / vp.width;
+    let layout = null;
+    if (typeof helperInfo !== 'undefined' && helperInfo && helperInfo.url) {
+      try { layout = layoutFromTextLayer(await engineLayout(canvas, frags.map(f => [f[0] * k, f[1] * k, f[2] * k, f[3] * k, f[4], f[5]])), canvas); }
+      catch (e) { if (stopRequested) throw e; console.warn('Макет по растру недоступен, страницы — построчно:', e.message); }
+    }
+    return { layout: layout || layoutFromFrags(frags, k, canvas), canvas };
+  } catch (e) { releaseCanvas(canvas); throw e; }
+}
+
+/* DOCX из потоков страниц: страницы идут с разрывом, страницы с разными колонтитулами — разделами.
+   Страница без потока (nothing recognized) выходит картинкой во всю полосу */
+async function createLayoutDocx(pages, opts = {}) {
+  requireLib(typeof JSZip !== 'undefined', 'JSZip');
+  pages = pages.filter(Boolean);
+  if (!pages.length) throw new Error('Нет страниц для создания DOCX');
+  for (const pg of pages) cutPictures(pg.flow, pg.canvas);
+  const zip = new JSZip();
+  const media = zip.folder('word').folder('media');
+  const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+  const rels = [`<Relationship Id="rIdStyles" Type="${REL}styles" Target="styles.xml"/>`];
+  const overrides = ['<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'];
+  let n = 0, mediaN = 0;
+  const newId = () => `rId${++n}`;
+  const PAGE_BREAK = '<w:r><w:br w:type="page"/></w:r>';
+  const rPr = o => `<w:rPr>${o.bold ? '<w:b/>' : ''}${o.italic ? '<w:i/>' : ''}<w:sz w:val="${Math.round(o.size * 2)}"/></w:rPr>`;
+  const runXml = (text, o) => `<w:r>${rPr(o)}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r>`;
+  const pPrXml = p => {
+    const style = p.role === 'h' ? '<w:pStyle w:val="Heading2"/>' : p.role === 'title' ? '<w:pStyle w:val="Heading1"/>' : p.role === 'list' ? '<w:pStyle w:val="ListParagraph"/>' : '';
+    const jc = p.align && p.align !== 'left' ? `<w:jc w:val="${p.align}"/>` : '';
+    const ind = (p.left || p.first) ? `<w:ind w:left="${Math.max(0, p.left)}"${p.first < 0 ? ` w:hanging="${-p.first}"` : p.first > 0 ? ` w:firstLine="${p.first}"` : ''}/>` : '';
+    const sp = `<w:spacing w:before="${p.before || 0}" w:after="${p.after || 0}"${p.line ? ` w:line="${p.line}" w:lineRule="atLeast"` : ''}/>`;
+    return `<w:pPr>${style}${p.role === 'h' || p.role === 'title' ? '<w:keepNext/>' : ''}${jc}${ind}${sp}</w:pPr>`;
+  };
+  const paraXml = p => `<w:p>${pPrXml(p)}${p.text ? runXml(p.text, p) : ''}</w:p>`;
+  // абзац из прогонов: {text} — текст, {field: true, text} — поле PAGE с показанным значением
+  const runsXml = (p, runs) => `<w:p>${pPrXml(p)}${runs.map(r => !r.text ? '' : r.field
+    ? `<w:fldSimple w:instr=" PAGE "><w:r>${rPr(p)}<w:t>${xmlEscape(r.text)}</w:t></w:r></w:fldSimple>` : runXml(r.text, p)).join('')}</w:p>`;
+  const drawing = (id, name, cx, cy) => `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${id}" name="${name}"/>` +
+    `<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+    `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+    `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${id}" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+    `<pic:blipFill><a:blip r:embed="${id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+  const addMedia = async (canvas, type) => {
+    const big = canvas.width * canvas.height > 250000;
+    const blob = await canvasToBlob(canvas, big ? 'image/jpeg' : type, 0.9);
+    const name = `image${++mediaN}.${big ? 'jpeg' : 'png'}`, id = newId();
+    media.file(name, await blob.arrayBuffer());
+    rels.push(`<Relationship Id="${id}" Type="${REL}image" Target="media/${name}"/>`);
+    return { id, name };
+  };
+  const tableXml = (el, pt) => {
+    const t = el.table, widths = t.cols.map(f => Math.max(280, Math.round(Math.min(el.width, DOCX_TEXT_W) * f)));
+    const total = widths.reduce((a, b) => a + b, 0), colsN = widths.length;
+    const b_ = (tag, on, sz) => `<w:${tag} w:val="${on ? 'single' : 'none'}" w:sz="${sz || 4}" w:space="0" w:color="auto"/>`;
+    let xml = `<w:tbl><w:tblPr><w:tblW w:w="${total}" w:type="dxa"/><w:tblInd w:w="${Math.max(0, el.left)}" w:type="dxa"/>` +
+      `<w:tblBorders>${b_('top', true)}${b_('left', t.boxed)}${b_('bottom', true)}${b_('right', t.boxed)}${b_('insideH', true)}${b_('insideV', t.boxed)}</w:tblBorders>` +
+      `<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="57" w:type="dxa"/><w:right w:w="57" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
+      `<w:tblGrid>${widths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>`;
+    t.rows.forEach(r => {
+      const cells = [];
+      let expect = 0;
+      for (const c of r.cells) {                           // пустые колонки между клетками — тоже клетки
+        if (c.c > expect) cells.push({ c: expect, span: c.c - expect, text: '' });
+        cells.push(c);
+        expect = c.c + c.span;
+      }
+      if (expect < colsN) cells.push({ c: expect, span: colsN - expect, text: '' });
+      xml += `<w:tr><w:trPr><w:trHeight w:val="${Math.round((r.h || 0) * pt * 20)}" w:hRule="atLeast"/></w:trPr>`;
+      for (const c of cells) {
+        const bottom = r.thick ? '<w:tcBorders><w:bottom w:val="single" w:sz="18" w:space="0" w:color="auto"/></w:tcBorders>' : '';
+        xml += `<w:tc><w:tcPr><w:tcW w:w="${widths.slice(c.c, c.c + c.span).reduce((a, b) => a + b, 0)}" w:type="dxa"/>${c.span > 1 ? `<w:gridSpan w:val="${c.span}"/>` : ''}${bottom}<w:vAlign w:val="center"/></w:tcPr>` +
+               paraXml({ text: c.text || '', size: c.size || CONFIG.ocrBodyPt, align: c.numeric ? 'right' : 'left', before: 0, after: 0, bold: !!c.bold }) + `</w:tc>`;
+      }
+      xml += '</w:tr>';
+    });
+    return xml + '</w:tbl>';
+  };
+  const imagePage = async pg => {                  // страница, с которой не снято ничего, кроме самой картинки
+    try {
+      const name = `page${++mediaN}.${pg.blob.type === 'image/jpeg' ? 'jpeg' : 'png'}`, id = newId();
+      media.file(name, await pg.blob.arrayBuffer());
+      rels.push(`<Relationship Id="${id}" Type="${REL}image" Target="media/${name}"/>`);
+      const k = Math.min(DOCX_TEXT_W / 20, (16838 - 2268) / 20) * 12700 / Math.max(pg.width, pg.height * DOCX_TEXT_W / (16838 - 2268));
+      return { kind: 'p', xml: `<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>${drawing(id, name, Math.round(pg.width * k), Math.round(pg.height * k))}</w:p>` };
+    } catch (e) { console.warn('Страница-картинка не вставлена', e); return null; }
+  };
+  const pageXml = async pg => {
+    if (!pg.flow) { const one = await imagePage(pg); return one ? [one] : []; }
+    const out = [];
+    for (const el of pg.flow.flow) {
+      if (el.skip) continue;
+      if (el.kind === 'table') { out.push({ kind: 'table', xml: tableXml(el, pg.flow.ptPerPx) }); continue; }
+      if (el.kind === 'img') {
+        if (!el.img) continue;
+        try {
+          const { id, name } = await addMedia(el.img, 'image/png');
+          const k = Math.min(pg.flow.ptPerPx * 12700, DOCX_TEXT_W / 20 * 12700 / Math.max(1, el.img.width));
+          out.push({ kind: 'p', xml: `<w:p><w:pPr><w:spacing w:before="${el.before || 0}" w:after="0"/><w:ind w:left="${Math.max(0, el.left || 0)}"/></w:pPr>${drawing(id, name, Math.round(el.img.width * k), Math.round(el.img.height * k))}</w:p>` });
+        } catch (e) { console.warn('Рисунок не вставлен', e); } finally { releaseCanvas(el.img); }
+        continue;
+      }
+      out.push({ kind: 'p', xml: paraXml(el) });
+    }
+    return out;
+  };
+
+  const norm = s => String(s || '').replace(/\d+/g, '#');
+  const sections = [];
+  for (const pg of pages) {
+    const key = pg.flow ? norm(pg.flow.header.map(p => p.text).join('|')) + '\n' + norm(pg.flow.footer.map(p => p.text).join('|')) + (pg.flow.landscape ? 'L' : 'P') : 'image';
+    const last = sections[sections.length - 1];
+    if (last && last.key === key) last.pages.push(pg); else sections.push({ key, pages: [pg] });
+  }
+  /* Колонтитул раздела на всех страницах одинаков, кроме номера страницы: цифры, меняющиеся от страницы
+     к странице, выходят полем PAGE, номер на первой странице раздела — начальным номером раздела */
+  const pageFields = sec => {
+    const res = { header: null, footer: null, start: null };
+    if (sec.pages.length < 2) return res;
+    const rowsOf = part => sec.pages.map(pg => (pg.flow[part] || []).map(p => p.text));
+    for (const part of ['header', 'footer']) {
+      const rows = rowsOf(part);
+      if (!rows[0].length || rows.some(r => r.length !== rows[0].length)) continue;
+      const splitAll = t => t.trim().split(/(\d+)/);
+      if (rows[0].some((_, j) => rows.some(r => { const a = splitAll(rows[0][j]), b = splitAll(r[j]); return a.length !== b.length || a.some((v, k) => k % 2 === 0 && v !== b[k]); }))) continue;
+      let start = null, varies = false;
+      const built = rows[0].map((_, j) => splitAll(rows[0][j]).map((seg, k) => {
+        if (k % 2 === 0 || rows.every(r => splitAll(r[j])[k] === seg)) return { text: seg };
+        varies = true;
+        if (start === null) start = parseInt(seg, 10);
+        return { field: true, text: seg };
+      }));
+      if (varies) { res[part] = built; if (res.start === null) res.start = start; }
+    }
+    return res;
+  };
+  const hdrXml = (tag, paras) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:${tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    paras.map(p => p.runs ? runsXml(Object.assign({}, p, { before: 0, after: 0, line: 0 }), p.runs) : paraXml(Object.assign({}, p, { before: 0, after: 0, line: 0 }))).join('') + `</w:${tag}>`;
+  let body = '', finalSect = '';
+  for (let si = 0; si < sections.length; si++) {
+    const sec = sections[si], first = sec.pages[0].flow, final = si === sections.length - 1;
+    const hdrId = first && first.header.length ? newId() : null, ftrId = first && first.footer.length ? newId() : null;
+    let pageStart = 1;
+    for (let k = 0; k < si; k++) pageStart += sections[k].pages.length;
+    let pageNumStart = null;                      // нумерация раздела начинается не с единицы (первый лист скана — «5»)
+    if (hdrId || ftrId) {
+      const fields = pageFields(sec);
+      if (fields.start != null && fields.start !== pageStart) pageNumStart = fields.start;
+      const part = name => {
+        const paras = fields[name] ? first[name].map((p, j) => Object.assign({}, p, { runs: fields[name][j] })) : first[name];
+        zip.folder('word').file(`${name}${si + 1}.xml`, hdrXml(name === 'header' ? 'hdr' : 'ftr', paras));
+        overrides.push(`<Override PartName="/word/${name}${si + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name}+xml"/>`);
+      };
+      if (hdrId) { part('header'); rels.push(`<Relationship Id="${hdrId}" Type="${REL}header" Target="header${si + 1}.xml"/>`); }
+      if (ftrId) { part('footer'); rels.push(`<Relationship Id="${ftrId}" Type="${REL}footer" Target="footer${si + 1}.xml"/>`); }
+    }
+    const land = first ? first.landscape : false;
+    const sect = `<w:sectPr>${hdrId ? `<w:headerReference w:type="default" r:id="${hdrId}"/>` : ''}${ftrId ? `<w:footerReference w:type="default" r:id="${ftrId}"/>` : ''}` +
+      `${pageNumStart != null ? `<w:pgNumType w:start="${pageNumStart}"/>` : ''}` +
+      `<w:pgSz w:w="${land ? 16838 : 11906}" w:h="${land ? 11906 : 16838}"${land ? ' w:orient="landscape"' : ''}/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>`;
+    if (final) finalSect = sect;                            // свойства последнего раздела — в конце документа
+    for (let pi = 0; pi < sec.pages.length; pi++) {
+      const pg = sec.pages[pi], lastPage = pi === sec.pages.length - 1;
+      const out = await pageXml(pg);
+      if (!out.length) continue;
+      const last = out[out.length - 1];
+      if (!lastPage) {                                      // конец страницы: разрыв в последнем абзаце (после таблицы — отдельным)
+        if (last.kind === 'p') last.xml = last.xml.replace(/<\/w:p>$/, PAGE_BREAK + '</w:p>');
+        else out.push({ kind: 'p', xml: `<w:p>${PAGE_BREAK}</w:p>` });
+      } else if (!final) {                                  // конец раздела: его свойства в последнем абзаце, следующий раздел — с новой страницы
+        if (last.kind === 'p') last.xml = last.xml.replace('</w:pPr>', sect + '</w:pPr>');
+        else out.push({ kind: 'p', xml: `<w:p><w:pPr>${sect}</w:pPr></w:p>` });
+      }
+      body += out.map(o => o.xml).join('');
+    }
+  }
+  body += finalSect;
+
+  const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"';
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${overrides.join('')}</Types>`);
+  zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.folder('word').file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}</w:body></w:document>`);
+  zip.folder('word').file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80"/></w:pPr></w:pPrDefault></w:docDefaults>` +
+    `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/></w:style></w:styles>`);
+  zip.folder('word').folder('_rels').file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`);
   return zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'DEFLATE' });
 }
 
