@@ -786,6 +786,62 @@ function topicPhrases(text) {
     .filter(x => x.freq >= 2 || x.score >= 2.3).sort((a, b) => b.score - a.score);
 }
 
+/* Страница-ведомость без заголовка (расчерченная таблица занимает большую часть листа, текст распознан ненадёжно):
+   тип по виду страницы и самая частая пара соседних читаемых слов таблицы — «Ведомость — OUT Mix», нет пары —
+   одно такое слово. Обрывки распознавания («100*360*110», «FA11801_1280») названием не становятся: слово — только
+   буквы, и не союз с предлогом; словарь не обязателен: название продукции («Полипропилен РР») словаря не знает */
+function ledgerName(meta) {
+  if (!meta || !(meta.tableShare >= 0.4) || !meta.tableText) return null;
+  const runs = String(meta.tableText).split(/[^A-Za-zА-Яа-яЁё]+/).filter(Boolean);
+  const low = w => w.toLowerCase();
+  const word = w => /^[a-zа-яё]{3,}$/i.test(w) && !STOP_RU.has(low(w)) && !STOP_EN.has(low(w)) && cleanOcrToken(w, 100, 0, scriptStats(w).cyr > 0);
+  const known = w => /^[а-яё]+$/i.test(w) ? isKnownWord(low(w)) : isKnownEnWord(low(w));
+  // считаем без регистра, а пишем так, как слово написано в таблице чаще всего («OUT Mix»)
+  const count = a => { const m = new Map(); for (const w of a) { const k = low(w); const e = m.get(k) || { n: 0, forms: new Map() }; e.n++; e.forms.set(w, (e.forms.get(w) || 0) + 1); m.set(k, e); } return [...m.entries()]; };
+  const form = e => [...e[1].forms.entries()].sort((x, y) => y[1] - x[1])[0][0];
+  const singles = count(runs.filter(word)).filter(e => e[1].n >= 3 && (known(e[0]) || e[1].n >= 5));
+  if (!singles.length) return null;
+  const pairs = [];
+  for (let i = 0; i + 1 < runs.length; i++) if (word(runs[i]) && word(runs[i + 1])) pairs.push(runs[i] + ' ' + runs[i + 1]);
+  const score = e => e[1].n * (1 + 0.1 * Math.min(...e[0].split(' ').map(w => w.length)));   // длинные слова читаются лучше кодов («OUT Mix», а не «Mix NE»)
+  const pair = count(pairs).filter(e => e[1].n >= 3).sort((x, y) => score(y) - score(x))[0];
+  const all = count(runs.filter(word)), byLow = new Map(all.map(e => [e[0], e]));
+  const topic = pair ? pair[0].split(' ').map(w => form(byLow.get(w))).join(' ') : form(singles[0]);
+  return { name: 'Ведомость — ' + cap1(topic), why: 'страница-ведомость без заголовка: тип страницы и самые частые читаемые слова таблицы',
+           type: 'vedomost', date: null, number: '', heading: '' };
+}
+
+/* Лист без заголовка (письмо, фото таблица): адресат в дательном падеже в начале текста — «Письмо — Миронову И.В.»;
+   нет его — тип документа по словам текста («Уважаемый», «Направляю»); нет и его — первая строка, которая читается
+   без догадок. Иначе имя остаётся шаблонным */
+function untitledName(text, type, wordsKnown) {
+  const lines = String(text).split('\n').map(l => l.trim()).filter(l => l.length >= 3).slice(0, 25);
+  // строка читается без догадок: все слова чистые, словарь знает не меньше 60 % слов от 4 букв («Фото» и «пакет»
+  // короткий словарь не знает); оборванная по краю листа строка (начинается со строчной, кончается союзом) — не имя
+  const readable = l => {
+    const ws = l.split(/\s+/), long = ws.filter(w => /\p{L}{4,}/u.test(w));
+    const bad = long.filter(w => { const t = w.match(/\p{L}{4,}/u)[0]; return /[\u0400-\u04FF]/.test(t) ? !isKnownWord(t) : /[A-Za-z]/.test(t) && !isKnownEnWord(t); });
+    const odd = ws.filter(w => /[\p{L}\d]/u.test(w) && !cleanOcrToken(w, 100, 0, true));
+    // целое предложение («Осмотр производился в условиях пасмурной погоды.») — не название: глагол на -ся/-сь
+    // либо точка в конце строки из четырёх и больше слов
+    const sentence = /[а-яё]{4,}с[яь](?:\s|$)/i.test(l) || /\.\s*$/.test(l) && ws.length >= 4;
+    return ws.length <= 8 && !odd.length && !sentence && long.length - bad.length >= 2 && bad.length <= 0.4 * long.length
+      && /^[\p{Lu}\d]/u.test(l) && !/^(?:[а-яёa-z]{1,2}|[а-яё]{3,}(?:ть|ться))$/i.test(ws[ws.length - 1]);
+  };
+  const person = /^([А-ЯЁ][а-яё]+(?:ову|еву|ину|ыну|ому|ему|у|е)\s+(?:[А-ЯЁ]\.\s*){1,2}[А-ЯЁ]?\.)$/, post = /^((?:Начальник|Директор|Руководител|Заведующ)[а-яё]+\s+[а-яё\s]{6,60})$/;
+  for (const l of lines) {                       // адресат ищем и дальше по листу: под штампом «Получено» и резолюцией он на 5–6-й строке
+    const who = person.exec(l), duty = who ? null : post.exec(l);
+    if (!(who || duty) || l.split(/\s+/).length > 8 || !cleanOcrToken(l, 100, 0, true) || duty && !wordsKnown(l)) continue;   // фамилию словарь не знает — достаточно чистого написания
+    return { name: 'Письмо — ' + (who || duty)[1].replace(/\s+/g, ' '), why: 'письмо без заголовка: адресат в начале текста', type: 'letter', date: null, number: '', heading: '' };
+  }
+  if (type && type.confident) {
+    const label = typeLabel(type, String(text));
+    if (wordsKnown(label)) return { name: label, why: 'заголовка нет — тип документа по словам текста', type: type.t.key, date: null, number: '', heading: '' };
+  }
+  const first = lines.find(l => readable(l) && !BOILER_HEAD.test(l) && !LETTERHEAD.test(l) && !ADDRESS.test(l) && !/^Получено/i.test(l));
+  return first ? { name: cap1(first.replace(/\.\s+/, ' — ')), why: 'заголовка нет — первая читаемая строка листа', type: 'letter', date: null, number: '', heading: '' } : null;
+}
+
 function analyzeDocument(text, meta) {
   text = String(text || '').slice(0, DOC_TEXT_MAX);
   meta = meta || {};
@@ -793,7 +849,9 @@ function analyzeDocument(text, meta) {
   // Слабые ветки имени (первая попавшаяся строка, «главная тема») для OCR закрыты: на обрывках
   // и почерке они дают «(подпись понятого) (подпись понятого)» и «Внутреннем объёме пом» ×6.
   const ocr = !!meta.ocr;
-  if (ocr && !meta.reliable) return null;
+  // Распознаванию в целом не верим (ведомость, обрывок листа, почерк): имя — только по заголовку разметки
+  // страницы, если каждое его слово читается без догадок; иначе остаётся имя по шаблону
+  const layoutOnly = ocr && !meta.reliable;
   if ((text.match(/\p{L}/gu) || []).length < 5 && !meta.title && !(meta.headings && meta.headings.length)) return null;
 
   text = text.split('\n').map(normalizeSpacing).join('\n');           // «С у м м ы» → «Суммы»
@@ -808,7 +866,7 @@ function analyzeDocument(text, meta) {
     const t = balanceTitle(titleFromText(stripDates(cleanLine(h))));
     if (t) cands.push({ title: t, source: 'layout' });
   }
-  if (head) cands.push({ title: head.title, source: 'text' });
+  if (head && !layoutOnly) cands.push({ title: head.title, source: 'text' });
   // OCR: в названии не должно быть псевдослов — кириллические слова проверяем русским словарём, латинские английским
   const firstUnknownTitleWord = title => (title.match(/\p{L}{4,}/gu) || []).find(t =>
     /[\u0400-\u04FF]/.test(t) ? !isKnownWord(t) : /[A-Za-z]/.test(t) ? !isKnownEnWord(t) : true);
@@ -832,7 +890,9 @@ function analyzeDocument(text, meta) {
     const sem = headingSemantics(cnd.title, text, type, cnd.source);
     const hit = { cnd, sem };
     const title = sem.ok ? (ocr ? ocrHeading(hit) : cnd.title) : '';
-    if (title) { if (!strong || sem.score > strong.sem.score) strong = { cnd, sem, title }; }
+    // по ненадёжному тексту берём первый сверху заголовок, который читается: нижний «Начальник …» — подпись,
+    // а не название, хотя его слова и встречаются в тексте чаще
+    if (title) { if (!strong || (!layoutOnly && sem.score > strong.sem.score)) strong = { cnd, sem, title }; }
     else if (sem.valid && sem.score >= 1 && (!medium || sem.score > medium.sem.score)) medium = hit;
     else if (sem.valid && !weak) weak = hit;
   }
@@ -842,17 +902,20 @@ function analyzeDocument(text, meta) {
   const topic = topics.length ? topics[0] : null;
 
   let base = '', how = '', topicForType = '';
+  if (layoutOnly && !strong) return ledgerName(meta) || untitledName(text, type, titleWordsKnown);   // без надёжного текста анализа содержания нет: заголовок разметки, ведомость, адресат либо первая читаемая строка
   if (strong) { base = strong.title; how = `смысл заголовка проверен: ${strong.sem.reasons.join(', ')}`; }
   else if (type && type.confident) {
     base = typeLabel(type, text);
     if (ocr && !titleWordsKnown(base)) base = type.t.label;                                // подтип распознан с ошибками — общее имя типа
+    const ledger = ocr && meta.tableShare >= 0.4 && ledgerName(meta);                       // страница-ведомость: к короткому типу — тема таблицы («Акт — OUT Mix»)
+    if (ledger && base.split(/\s+/).length <= 2) base += ' — ' + ledger.name.replace(/^Ведомость — /, '');
     if (topic && !base.toLowerCase().includes(topic.phrase.split(' ')[0])) topicForType = topic.phrase;   // добавим, только если нет сторон/ФИО
     how = 'заголовок смыслом не подтверждён — название по анализу содержания';
   }
   else if (!ocr && medium) { base = medium.cnd.title; how = 'заголовок связан с текстом (подтверждение частичное)'; }
   else if (!ocr && topic && !type && topic.freq >= 2) { base = cap1(topic.phrase); how = 'тип не определён — название по главной теме текста'; }
   else if (!ocr && weak) { base = weak.cnd.title; how = 'по заголовку (смысловое подтверждение слабое)'; }
-  else return null;
+  else return ledgerName(meta) || (ocr ? untitledName(text, type, titleWordsKnown) : null);   // ведомость или лист без заголовка — и по надёжному тексту
 
   base = stripDates(base);
   if (!base) return null;
@@ -861,7 +924,7 @@ function analyzeDocument(text, meta) {
     let parts = base.split(/\s+/);
     const bad = parts.findIndex(t => /\p{L}/u.test(t) && /\d/u.test(t));
     if (bad > 0) parts = parts.slice(0, bad);
-    while (parts.length > 1 && /^(?:[^\p{L}]*\p{L}[^\p{L}]*|о|об|по|от|для|в|на|к|с|со|и|или|при|за|про)$/u.test(parts[parts.length - 1])) parts.pop();
+    while (parts.length > 1 && /^(?:[^\p{L}]*\p{L}[^\p{L}]*|о|об|по|от|для|в|на|к|с|со|и|или|при|за|про|№|N|No)$/u.test(parts[parts.length - 1])) parts.pop();
     base = balanceTitle(parts.join(' '));
     const sub = strong && type && type.t.sub && type.t.sub.exec(base);   // «СОГЛАСИЕ …» — берём подтип целиком, без хвоста
     if (sub && sub.index === 0) base = cap1(sub[0].toLowerCase().replace(/\s+/g, ' ').trim());
@@ -1721,7 +1784,7 @@ function mergeDistantLineParts(lines) {
   const merged = [];
   let cur = null;
   for (const l of sorted) {
-    if (!l.box || !l.text) { if (cur) { merged.push(cur); cur = null; } merged.push(l); continue; }
+    if (!l.box || !l.text || l.rr) { if (cur) { merged.push(cur); cur = null; } merged.push(l); continue; }   // перечитанная строка — целая строка своей вырезки
     const cy = (l.box[1] + l.box[3]) / 2;
     const h = Math.max(4, l.box[3] - l.box[1]);
     if (cur && Math.abs(cy - cur._cy) < Math.max(10, h * 0.7)) {
@@ -1939,7 +2002,7 @@ function formatIndraResult(res) {
     let text = l.text ? normalizeSpacing(String(l.text)) : '';
     if (pageCyr || pageLatin) text = text.split(' ').filter(t => !foreignWord(t)).join(' ');
     const box = normalizeBox(l.box);
-    return { i, box, conf, ang: Number(l.ang) || 0, ih: Number(l.ih) || 0, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1,
+    return { i, box, conf, ang: Number(l.ang) || 0, ih: Number(l.ih) || 0, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, pic: !!l.pic, rr: !!l.rr,
              text: box ? text.split(' ').map(t => layoutToken(t, conf)).filter(Boolean).join(' ') : '' };
   });
   for (const it of litems) it.drop = !it.text || (it.t == null && lineIsNoise(it));
@@ -1952,26 +2015,33 @@ function formatIndraResult(res) {
     if (!box) continue;
     const label = String(b.label || ''), idx = [];
     const adopt = it => { it.block = layoutBlocks.length; it.label = label; idx.push(it.i); };
+    if (b.rr) { layoutBlocks.push({ label, box, items: idx, rr: true }); continue; }   // блок перечитанной мелкой печати: строки приходят с ним
     if (!/^picture$/i.test(label)) {
       // строка, разделённая надвое уже после разметки блоков (детектор слил две строки), лежит в рамке предыдущего блока
-      while (prevBlock >= 0 && cursor < litems.length && inBox(centre(litems[cursor]), layoutBlocks[prevBlock].box) && !inBox(centre(litems[cursor]), box)) {
+      while (prevBlock >= 0 && cursor < litems.length && !litems[cursor].rr && inBox(centre(litems[cursor]), layoutBlocks[prevBlock].box) && !inBox(centre(litems[cursor]), box)) {
         const extra = litems[cursor];
         extra.block = prevBlock; extra.label = layoutBlocks[prevBlock].label;
         if (layoutBlocks[prevBlock].items[layoutBlocks[prevBlock].items.length - 1] !== extra.i) layoutBlocks[prevBlock].items.push(extra.i);
         cursor++;
       }
       // блоки делят порядок чтения на идущие подряд строки: их столько же, сколько строк в тексте блока
-      for (let k = Math.max(1, String(b.text || '').split('\n').length); k > 0 && cursor < litems.length; k--, cursor++) adopt(litems[cursor]);
+      for (let k = Math.max(1, String(b.text || '').split('\n').length); k > 0 && cursor < litems.length; k--, cursor++) {
+        while (cursor < litems.length && litems[cursor].rr) cursor++;   // строка повторного чтения (мелкая печать) — вне счёта: её блок идёт по рамке
+        if (cursor >= litems.length) break;
+        adopt(litems[cursor]);
+      }
       prevBlock = layoutBlocks.length;
     }
     layoutBlocks.push({ label, box, items: idx });
   }
   for (const it of litems) if (it.block < 0 && it.box) {       // счёт строк разошёлся: строка относится к блоку, в рамку которого попадает её центр
-    layoutBlocks.forEach((b, bi) => { if (inBox(centre(it), b.box)) { it.block = bi; it.label = b.label; if (b.items[b.items.length - 1] !== it.i) b.items.push(it.i); } });
+    let owner = -1;                                                // (последнему из таких — блок перечитанной мелкой печати идёт после блоков движка)
+    layoutBlocks.forEach((b, bi) => { if (inBox(centre(it), b.box) && (!it.rr || b.rr)) owner = bi; });   // перечитанная строка — только в свой блок (рамки прежних обрывков лежат там же)
+    if (owner >= 0) { it.block = owner; it.label = layoutBlocks[owner].label; if (layoutBlocks[owner].items[layoutBlocks[owner].items.length - 1] !== it.i) layoutBlocks[owner].items.push(it.i); }
   }
 
   const layout = { width: Number(res.width) || 0, height: Number(res.height) || 0, items: litems, blocks: layoutBlocks,
-                   pictures: (res.pictures || []).map(normalizeBox).filter(Boolean), tables: layoutTables(res.tables, litems) };
+                   pictures: layoutPictures(res.pictures), frame: normalizeBox(res.frame), tables: layoutTables(res.tables, litems), shades: layoutShades(res.shades) };
 
   return { text: assemble('lo', true), titleText: assemble('hi', false), headings: headings.map(h => h.text), wordLines, quality, layout };
 }
@@ -1999,6 +2069,64 @@ async function ocrCanvas(sourceCanvas, onProgress) {
 }
 
 
+
+/* Страница PDF — цельная картинка (скан): её растр в родном разрешении, без пересчёта при рендере страницы —
+   распознавание получается таким же, как у файла картинки. Не скан — null */
+async function scanPageBitmap(page) {
+  try {
+    const ops = await page.getOperatorList(), O = pdfjsLib.OPS || {};
+    const names = [];
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      if (ops.fnArray[i] === O.paintImageXObject) names.push(ops.argsArray[i][0]);
+      else if ([O.paintInlineImageXObject, O.paintImageMaskXObject, O.paintImageXObjectRepeat, O.paintInlineImageXObjectGroup].includes(ops.fnArray[i])) return null;
+    }
+    if (names.length !== 1) return null;
+    const vp = page.getViewport({ scale: 1 }), aspect = vp.width / vp.height;
+    let img = page.objs.get(names[0]);
+    if (!img) img = await new Promise(res => page.objs.get(names[0], res));
+    if (!img || !(img.width > 0 && img.height > 0) || Math.abs(img.width / img.height - aspect) > 0.06 * aspect) return null;   // картинка не на всю страницу
+    if (Math.max(img.width, img.height) < 1200 || img.width * img.height > CONFIG.maxCanvasArea || Math.max(img.width, img.height) > CONFIG.maxCanvasSide) return null;
+    const c = document.createElement('canvas');
+    c.width = img.width; c.height = img.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (img.bitmap) {
+      ctx.drawImage(img.bitmap, 0, 0);
+    } else {
+      const n = img.width * img.height, rgba = new Uint8ClampedArray(n * 4), d = img.data, bpp = img.kind === 3 ? 4 : img.kind === 2 ? 3 : 1;
+      for (let i = 0, j = 0; i < n; i++, j += bpp) {
+        rgba[4 * i] = bpp === 1 ? (d[j] ? 255 : 0) : d[j];
+        rgba[4 * i + 1] = bpp === 3 ? d[j + 1] : rgba[4 * i];
+        rgba[4 * i + 2] = bpp === 3 ? d[j + 2] : rgba[4 * i];
+        rgba[4 * i + 3] = 255;
+      }
+      ctx.putImageData(new ImageData(rgba, img.width, img.height), 0, 0);
+    }
+    return c;
+  } catch (e) { return null; }
+}
+
+/* Есть ли в PDF страницы без текстового слоя (скан, смесь): локальный движок вкладывает их в DOCX картинкой
+   без распознавания — таблицы и текст теряются; такой файл ведёт браузерный путь, с OCR и макетом */
+async function pdfNeedsOcr(file) {
+  if (typeof pdfjsLib === 'undefined') return false;
+  const pdf = await openPdfQuiet(file);
+  if (!pdf) return false;
+  try {
+    const n = pdf.numPages, step = n > 60 ? 10 : 1;     // в толстом файле — первая, последняя и каждая десятая
+    for (let p = 1; p <= n; p++) {
+      if (step > 1 && p > 3 && p < n && (p - 1) % step) continue;
+      throwIfStopped();
+      const page = await pdf.getPage(p);
+      let text = '';
+      try { text = await extractPageText(page); } catch (e) {}
+      page.cleanup();
+      if (!(text.replace(/\s/g, '').length >= CONFIG.minPageTextChars && isTextReadable(text))) return true;
+    }
+  } catch (e) {
+    if (stopRequested) throw e;
+  } finally { try { pdf.destroy(); } catch (e) {} }
+  return false;
+}
 
 async function openPdfSafe(file) {
   requireLib(typeof pdfjsLib !== 'undefined', 'pdf.js');
@@ -2086,9 +2214,27 @@ async function renderPageCanvas(page, targetMaxSize = CONFIG.renderTargetPx) {
   }
 }
 
-async function processPdfPageRobust(pdf, pageNum, index, total) {
+async function processPdfPageRobust(pdf, pageNum, index, total, native = null) {
   const attempts = [];
   const targets = [CONFIG.renderTargetPx, 1500, 1000];
+  if (native) {                                         // страница — цельная картинка скана: читается как есть, в родном разрешении
+    const method = `OCR картинки скана (стр. ${pageNum})`;
+    try {
+      throwIfStopped();
+      updateFileProgress(index, ((pageNum - 0.7) / total) * 100, `Стр. ${pageNum}/${total}: OCR...`);
+      const ocr = await ocrCanvas(native);
+      if (ocr.canvas !== native) releaseCanvas(native);
+      attempts.push({ method, success: true, confidence: ocr.confidence });
+      if (ocr.quality && (ocr.quality.useful || ocr.quality.detectedLines >= CONFIG.ocrPageMinLines)) {
+        return { text: ocr.text, canvas: ocr.canvas, wordLines: ocr.wordLines, angle: ocr.angle, quality: ocr.quality, titleText: ocr.titleText, headings: ocr.headings, layout: ocr.layout, attempts };
+      }
+      releaseCanvas(ocr.canvas);                        // с картинки не снято ничего — страница читается с обычного рендера
+    } catch (err) {
+      releaseCanvas(native);
+      if (stopRequested || (err && err.ocrUnavailable)) throw err;
+      attempts.push({ method, success: false, error: err.message });
+    }
+  }
 
   for (let k = 0; k < targets.length; k++) {
     throwIfStopped();
@@ -2293,6 +2439,16 @@ function isLexWord(w) {
   return EN_LEX.has(w);
 }
 
+/* Рисунки с сервера: [x0, y0, x1, y1, kind] → {box, kind} */
+function layoutPictures(raw) {
+  return (raw || []).map(p => { const box = normalizeBox(Array.isArray(p) ? p.slice(0, 4) : p); return box ? { box, kind: p[4] } : null; }).filter(Boolean);
+}
+
+/* Заливки с сервера: [x0, y0, x1, y1, тон] → {box, level}; тон — яркость заливки относительно бумаги (0.7–0.95) */
+function layoutShades(raw) {
+  return (raw || []).map(s => { const box = normalizeBox(Array.isArray(s) ? s.slice(0, 4) : s); return box ? { box, level: Number(s[4]) || 0 } : null; }).filter(Boolean);
+}
+
 /* Расчерчённые таблицы из ответа движка: клетки ссылаются на строки макета по их номеру */
 function layoutTables(raw, items) {
   const get = typeof items.get === 'function' ? k => items.get(k) : k => items[k];
@@ -2301,17 +2457,202 @@ function layoutTables(raw, items) {
       cells: (r.cells || []).map(c => ({ c: c.c, span: c.span || 1, items: (c.lines || []).map(get).filter(x => x && x.box) })) })) })).filter(t => t.bbox);
 }
 
-/* Макет страницы → поток элементов: {header, footer, flow, landscape, ptPerPx}
-   flow: абзацы {kind:'p'}, таблицы {kind:'table'}, рисунки {kind:'img'} в порядке чтения */
-function buildPageFlow(layout) {
+/* Макет страницы → поток элементов: {header, footer, flow, landscape, ptPerPx, frame}
+   flow: абзацы {kind:'p'}, таблицы {kind:'table'}, рисунки {kind:'img'} в порядке чтения.
+   linesAsPics: тексту на странице верить нельзя (обрезок фото, рисунок с надписями) — строки не печатаются,
+   а вырезаются из страницы вместе с остальным чернилом: так со страницы не пропадает ничего */
+function buildPageFlow(layout, opts = {}) {
   const W = layout.width || 1, H = layout.height || 0;
   const exact = !!layout.exact;                      // текстовый слой PDF: геометрия точная, кегль и начертание известны
   const items = layout.items || [], tables = layout.tables || [];
-  const live = it => it && it.box && !it.drop && it.text;
+  const asPic = !!opts.linesAsPics;
+  const median = a => { const s = a.filter(v => v > 0).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; };
+  const area = b => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const overlap = (a, b) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const lh0 = median(items.filter(it => it.box).map(it => it.ih)) || median(items.filter(it => it.box).map(it => it.box[3] - it.box[1])) || 30;
+  const textLine = it => it && it.box && !it.drop && !it.pic && it.text;
+  const textLines = items.filter(textLine);
+  // строки настоящих таблиц (не рамки-маркера в одну клетку с микропечатью): их текст не прячется и не поглощается
+  // рисунками — соседи по клетке и соседним строкам (печать, подпись, неразобранное имя) для неё просто соседние строки
+  const real = t => t.rows.length >= 2 || (t.rows[0] && t.rows[0].cells.length >= 2);
+  const cellLines = new Set(tables.filter(real).reduce((a, t) => a.concat(...t.rows.map(r => r.cells.reduce((b, c) => b.concat((c.items || []).map(x => x.i)), []))), []));
+  /* Страница-ведомость: таблица во всю ширину листа, а по бокам кадра — соседний лист разворота (его строки,
+     фотографии). Всё, что лежит целиком за краями такой таблицы на её высоте, — не эта страница */
+  for (const t of tables) {
+    if (t.rows.length < 5 || !t.bbox || t.bbox[2] - t.bbox[0] < 0.5 * W) continue;
+    // край таблицы на фото идёт наклонно: пол-строки захода за рамку таблицы ещё не значит «в таблице».
+    // Высокая таблица (больше 40% листа) значит ведомость: рядом с ней на всей высоте листа — только соседний лист
+    const tall = t.bbox[3] - t.bbox[1] >= 0.4 * H;
+    const beside = b => (b[2] <= t.bbox[0] + 0.5 * lh0 || b[0] >= t.bbox[2] - 0.5 * lh0)
+      && (b[1] >= t.bbox[1] - 2 * lh0 || (b[1] + b[3]) / 2 > 0.2 * H) && (b[3] <= t.bbox[3] + 2 * lh0 || tall);
+    for (const it of items) if (it.box && it.t == null && beside(it.box)) it.box = null;
+    for (let i = textLines.length - 1; i >= 0; i--) if (!textLines[i].box) textLines.splice(i, 1);
+    layout.pictures = (layout.pictures || []).filter(p => !beside(p.box));
+  }
+  /* Надпись в рисунке (название фирмы в логотипе), прочитанная как текст невероятной ширины знака, — часть рисунка */
+  const cwMain = median(textLines.filter(it => (it.text || '').length >= 14).map(it => (it.box[2] - it.box[0]) / it.text.length)) || 0;
+  for (let i = textLines.length - 1; i >= 0; i--) {
+    const it = textLines[i], t = (it.text || '').trim();
+    if (cwMain && t.length <= 12 && !cellLines.has(it.i) && (it.box[2] - it.box[0]) / it.text.length >= 2.2 * cwMain
+        && (layout.pictures || []).some(q => q.box[0] < it.box[2] + 0.5 * lh0 && q.box[2] > it.box[0] - 0.5 * lh0 && q.box[1] < it.box[3] + 0.5 * lh0 && q.box[3] > it.box[1] - 0.5 * lh0)) {
+      it.pic = true;
+      textLines.splice(i, 1);
+    }
+  }
+  /* Рисунки: с сервера приходит всё, что не текст и не линейки таблиц (печать, подпись, фото, схема, шапка бланка).
+     Строка, которой не место в тексте (почерк в псевдословах, обрывок), вырезается сама, если рисунок сервера её
+     не накрыл. Соседние рамки сливаются — печать из двух дуг не выходит двумя картинками */
+  const pics = (layout.pictures || []).map(p => ({ box: p.box.slice(), kind: p.kind }));
+  for (const it of items) {
+    if (!it.box || !it.text || !(asPic || it.drop || it.pic) || (!asPic && it.conf < CONFIG.ocrLineMinConf)) continue;
+    if (!pics.some(p => overlap(p.box, it.box) >= 0.6 * area(it.box))) pics.push({ box: it.box.slice(), kind: 'line' });
+  }
+  /* клетки таблицы: по их прямоугольникам рисунок, лежащий в клетке (печать, подпись, фото), попадает в клетку */
+  const cellRects = t => t.rects || (t.rects = (() => {
+    const cum = [0]; for (const f of t.cols) cum.push(cum[cum.length - 1] + f);
+    let y = t.bbox[1];
+    return t.rows.map(r => {
+      const row = (r.cells.length ? r.cells : [{ c: 0, span: t.cols.length }]).map(c => ({ c: c.c, span: c.span || 1, pics: [],
+        rect: [t.bbox[0] + (t.bbox[2] - t.bbox[0]) * cum[c.c], y, t.bbox[0] + (t.bbox[2] - t.bbox[0]) * cum[c.c + (c.span || 1)], y + r.h] }));
+      y += r.h;
+      return row;
+    });
+  })());
+  const rects = tables.filter(t => t.rows.length).map(cellRects);
+  const cellOf = p => {
+    const cx = (p[0] + p[2]) / 2, cy = (p[1] + p[3]) / 2;
+    for (const t of rects) for (const row of t) for (const r of row) if (cx >= r.rect[0] && cx <= r.rect[2] && cy >= r.rect[1] && cy <= r.rect[3]) return r;
+    return null;
+  };
+  // рисунок, под которым оказались почти все строки страницы, а строки занимают в его рамке не меньше 40%, — не рисунок,
+  // а поле (тень, склейка): строки остаются текстом. Проверяется до слияния: иначе поле увлечёт за собой соседние фото
+  const field = b => textLines.length >= 4 && textLines.filter(it => overlap(b, it.box) >= 0.7 * area(it.box)).length >= 0.6 * textLines.length
+    && textLines.reduce((n, it) => n + overlap(b, it.box), 0) >= 0.4 * area(b);
+  /* Строка, зажатая вплотную между рисунками сверху и снизу (мелкая печать бланка, которую движок не читает:
+     соседние строки вышли рисунками), — часть того же рисунка: её прочитанный обрывок — не заголовок.
+     Хоть один из рисунков должен быть полосой высотой в пару строк: между двумя фотографиями — подпись, текст */
+  for (const it of items) {
+    if (!it.box || !it.text || asPic || it.drop || it.pic || it.conf < CONFIG.ocrLineMinConf || cellLines.has(it.i)) continue;
+    const wd = it.box[2] - it.box[0];
+    const beside = (above, strip) => (layout.pictures || []).some(q => {
+      const xov = Math.max(0, Math.min(q.box[2], it.box[2]) - Math.max(q.box[0], it.box[0])), qw = q.box[2] - q.box[0];
+      return (!strip || q.box[3] - q.box[1] <= 3 * lh0) && xov >= 0.6 * wd && qw <= 1.6 * wd
+        && (above ? q.box[3] >= it.box[1] - 2.2 * lh0 && q.box[3] <= it.box[1] + 0.5 * lh0
+                  : q.box[1] >= it.box[3] - 0.5 * lh0 && q.box[1] <= it.box[3] + 2.2 * lh0);
+    });
+    if (beside(true) && beside(false) && (beside(true, true) || beside(false, true))) it.pic = true;
+  }
+  const kept = [];
+  for (const g of pics) {
+    const p = g.box;
+    if (p[2] - p[0] < 2 || p[3] - p[1] < 2 || field(p)) continue;
+    // тонкий штрих под строкой (подчёркивание, обрывок буквы): он уже напечатан текстом
+    if (g.kind !== 'blob' && Math.min(p[2] - p[0], p[3] - p[1]) <= 0.35 * lh0 && textLines.reduce((n, it) => n + overlap(p, it.box), 0) >= 0.5 * area(p)) continue;
+    const m = 0.5 * lh0, cell = cellOf(p);
+    const near = cell ? null : kept.find(q => !cellOf(q.box) && p[0] < q.box[2] + m && p[2] > q.box[0] - m && p[1] < q.box[3] + m && p[3] > q.box[1] - m);
+    // сливаются, только если между ними не окажется строка текста (подпись между двумя фото остаётся текстом)
+    const swallows = near && (() => {
+      const u = [Math.min(p[0], near.box[0]), Math.min(p[1], near.box[1]), Math.max(p[2], near.box[2]), Math.max(p[3], near.box[3])];
+      return textLines.some(it => {
+        const cx = (it.box[0] + it.box[2]) / 2, cy = (it.box[1] + it.box[3]) / 2;
+        return cx >= u[0] && cx <= u[2] && cy >= u[1] && cy <= u[3] && [p, near.box].every(b => overlap(b, it.box) < 0.5 * area(it.box));
+      });
+    })();
+    if (near && !swallows) { near.box = [Math.min(p[0], near.box[0]), Math.min(p[1], near.box[1]), Math.max(p[2], near.box[2]), Math.max(p[3], near.box[3])]; }
+    else kept.push(g);
+  }
+  /* Линейки-пробелы бланка («На ________ от ________»): короткая горизонтальная черта в строке текста, над которой
+     ничего нет, — подчёркивания в абзаце; черта под самым текстом — его подчёркивание, в рисунке не нуждается;
+     просвет в таком подчёркивании между словами — тоже не рисунок */
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const g = kept[i], p = g.box, w = p[2] - p[0], h = p[3] - p[1];
+    if (g.kind === 'blob' || w > 16 * lh0 || h > 0.4 * lh0 || cellOf(p)) continue;
+    // тонкая полоса внутри таблицы, но вне её клетки (пустая графа), — обрывок линейки или просвечивание, не подчёркивание
+    if (tables.some(t => t.bbox && p[0] >= t.bbox[0] - lh0 && p[2] <= t.bbox[2] + lh0 && p[1] >= t.bbox[1] - lh0 && p[3] <= t.bbox[3] + lh0)) { kept.splice(i, 1); continue; }
+    const cy = (p[1] + p[3]) / 2;
+    const row = textLines.filter(it => Math.abs((it.box[1] + it.box[3]) / 2 - cy) <= 0.9 * lh0 && it.box[0] < p[2] + 1.2 * lh0 && it.box[2] > p[0] - 1.2 * lh0);
+    if (!row.length) continue;
+    if (row.some(it => overlap(it.box, p) >= 0.5 * Math.max(1, w * h) && it.box[3] >= p[1] - 0.3 * lh0)) { kept.splice(i, 1); continue; }
+    if (w >= 1.5 * lh0) {
+      const near = row.slice().sort((a, b) => Math.max(p[0] - a.box[2], a.box[0] - p[2], 0) - Math.max(p[0] - b.box[2], b.box[0] - p[2], 0))[0];   // ближайшая по горизонтали строка ряда: её блок и высота букв
+      if (near.block >= 0 && layout.blocks[near.block]) {
+        const it = { i: items.length, box: p.slice(), conf: 100, ih: near.ih, text: '_'.repeat(Math.max(2, Math.round(w / (0.7 * (near.ih || lh0))))), blank: true,
+          t: null, label: near.label, block: near.block, drop: false, pic: false };
+        items.push(it);
+        layout.blocks[near.block].items.push(it.i);
+        kept.splice(i, 1);
+        continue;
+      }
+    } else if (row.some(it => it.box[2] <= p[0] && p[0] - it.box[2] <= 1.2 * lh0) && row.some(it => it.box[0] >= p[2] && it.box[0] - p[2] <= 1.2 * lh0)) { kept.splice(i, 1); continue; }
+  }
+  for (let i = kept.length - 1; i >= 0; i--) {         // щепка: короткий и тонкий штрих вне строки текста (просвечивание
+    const p = kept[i].box;                             // оборота, обрывок линейки) — не рисунок
+    if (!cellOf(p) && Math.min(p[2] - p[0], p[3] - p[1]) <= 0.25 * lh0 && Math.max(p[2] - p[0], p[3] - p[1]) <= 2 * lh0) kept.splice(i, 1);
+  }
+  /* Снимок ведомости: рисунок, которого не касается ни одна строка текста и который лежит у края кадра либо узкой
+     полосой, — соседний лист, обложка, пальцы, край листа; рисунком остаются предметы в клетках и широкие
+     (название ведомости, вышедшее рисунком) */
+  if (tables.some(t => t.bbox && t.bbox[2] - t.bbox[0] >= 0.3 * W && t.bbox[3] - t.bbox[1] >= 0.5 * H && t.rows.length >= 8)) {
+    for (let i = kept.length - 1; i >= 0; i--) {
+      const p = kept[i].box, w = p[2] - p[0], h = p[3] - p[1];
+      if (cellOf(p) || (w >= 0.3 * W && h < 0.25 * H)) continue;
+      const touch = textLines.some(it => !it.drop && !it.pic && it.box[0] < p[2] - 0.3 * lh0 && it.box[2] > p[0] + 0.3 * lh0 && it.box[1] < p[3] - 0.3 * lh0 && it.box[3] > p[1] + 0.3 * lh0);
+      const edge = p[0] <= 2 || p[1] <= 2 || p[2] >= W - 2 || p[3] >= H - 2;
+      if (!touch && (edge || w < 0.3 * W)) kept.splice(i, 1);
+    }
+    /* Крупный рисунок, вышедший за край таблицы к краю кадра (полоса стола, плакат и пальцы слева; стопка листов
+       сверху; угол соседнего листа снизу), — не рисунок документа, даже если его рамка задевает строки: внутри
+       таблицы лежит меньше половины его площади. Предмет в клетке (подпись, печать) остаётся */
+    const bg = [];
+    for (let i = kept.length - 1; i >= 0; i--) {
+      const p = kept[i].box, w = p[2] - p[0], h = p[3] - p[1];
+      const edge = p[0] <= 2 || p[1] <= 2 || p[2] >= W - 2 || p[3] >= H - 2;
+      if (!edge) continue;
+      const inside = Math.max(0, ...tables.map(t => t.bbox ? overlap(p, t.bbox) : 0)) / Math.max(1, w * h);
+      // фон за таблицей (темная стена, соседний лист), вышедший одной кляксой от края кадра поверх колонки: проходит
+      // через три и больше строк таблицы — предмет в клетке (подпись, печать, фото графы) лежит в одной строке
+      const spans = t => {
+        let y = t.bbox[1], n = 0;
+        for (const r of t.rows) { if (Math.min(p[3], y + r.h) - Math.max(p[1], y) > 0.5 * r.h) n++; y += r.h; }
+        return n;
+      };
+      if (cellOf(p) && inside >= 0.5 && !tables.some(t => t.bbox && spans(t) >= 3)) continue;
+      if (w >= 0.9 * W && h <= 0.1 * H || inside < 0.5 && (h >= 0.5 * H || w < 0.3 * W || h < 0.15 * H)
+          || tables.some(t => t.bbox && spans(t) >= 3)) { kept.splice(i, 1); bg.push(p); }
+    }
+    const strips = [];
+    for (const it of textLines) {
+      // уверенно прочитанная строка внутри снятого фона — текст документа (рамка фона — объединение кусков, накрывает
+      // и соседние строки); неуверенная — надпись фона (плакат, обложка), не текст
+      if (cellLines.has(it.i) || it.conf >= 80 || !bg.some(b => overlap(b, it.box) >= 0.7 * area(it.box))) continue;
+      it.bg = true;
+      // кроме неуверенной строки вплотную к таблице (её верх либо низ): неровный край листа — детектор слил две строки
+      // и прочитал мусором; строка уходит вырезкой, чтобы её содержимое не пропало
+      if (!kept.some(g => overlap(g.box, it.box) >= 0.6 * area(it.box)) && tables.some(t => t.bbox && t.rows.length >= 8
+          && it.box[0] >= t.bbox[0] - lh0 && it.box[2] <= t.bbox[2] + lh0
+          && ((it.box[3] >= t.bbox[1] - 2 * lh0 && it.box[1] >= t.bbox[1] - 6 * lh0) || (it.box[1] <= t.bbox[3] + 2 * lh0 && it.box[3] <= t.bbox[3] + 6 * lh0)))) strips.push(it.box.slice());
+    }
+    for (let i = 0; i < strips.length; i++) {           // слипшиеся рамки строк — одна вырезка
+      for (let j = i + 1; j < strips.length; j++) {
+        const a = strips[i], b = strips[j];
+        if (a && b && Math.min(a[3], b[3]) - Math.max(a[1], b[1]) > 0.3 * Math.min(a[3] - a[1], b[3] - b[1])) {
+          strips[i] = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+          strips[j] = null;
+        }
+      }
+    }
+    for (const b of strips) if (b) kept.push({ box: b, kind: 'line' });
+  }
+  // строка видна в рисунке: текстом не дублируется; строке зоны колонтитула, наполовину накрытой рисунком
+  // (название фирмы в баннере), хватает и трети — это часть рисунка, а не колонтитул
+  // строка клетки таблицы текстом не дублируется только рисунком своей клетки: фон снимка (тень, соседний лист),
+  // вышедший рисунком поверх таблицы, текст ведомости не прячет
+  for (const it of textLines) it.hidden = !cellLines.has(it.i) && (!!it.bg || kept.some(g => overlap(g.box, it.box) >= (LAYOUT_RUNNING.test(it.label) ? 0.3 : 0.7) * area(it.box)));
+  for (const g of kept) { const r = cellOf(g.box); if (r) { r.pics.push(g); g.inCell = true; } }   // рисунок в клетке таблицы принадлежит клетке — до сборки таблиц
+  const live = it => textLine(it) && !it.hidden;
   const body = items.filter(it => live(it) && (it.block < 0 || !LAYOUT_RUNNING.test(it.label)));
   const hasTable = tables.some(t => t.rows.some(r => r.cells.length));
-  if (!body.length && !hasTable) return null;
-  const median = a => { const s = a.filter(v => v > 0).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; };
+  if (!body.length && !hasTable && !kept.length) return null;
   const ihs = body.filter(it => it.t == null && !/^table$/i.test(it.label)).map(it => it.ih);
   const medIh = median(ihs) || median(body.map(it => it.ih)) || median(body.map(it => it.box[3] - it.box[1])) || 30;
   let cx0 = body.length ? Math.min(...body.map(it => it.box[0])) : Infinity;
@@ -2335,22 +2676,44 @@ function buildPageFlow(layout) {
   const textOf = its => its.map(it => it.text).join('');
   const capsOf = its => { const t = textOf(its); return !/[a-zа-яё]/.test(t) && (t.match(/[A-ZА-ЯЁ]/g) || []).length >= 4; };
   const pitchOf = its => { const tops = its.map(it => it.box[1]); return its.length >= 2 ? median(tops.slice(1).map((t, i) => t - tops[i])) : 0; };
-  /* Кегль: рамка изогнутой строки выше её шрифта, поэтому высота чернила ограничена шагом строк
-     (шрифт не бывает выше шага), а всё приводится к основному тексту — шагу многострочных абзацев.
-     У текстового слоя кегль известен точно — берём его */
+  /* Ширина знака (пикселей на символ строки) — основная мера кегля: она одна у строк одного шрифта, тогда как
+     высота чернила зависит от того, какие в строке буквы (одни строчные — вдвое ниже, чем с прописными и
+     выносными), а шаг строк — от интервалов набора. Прописные шире строчных: строка в прописных приводится к ним */
+  const capsK = its => capsOf(its) ? 1.22 : 1;
+  const charW = its => {
+    const n = its.reduce((a, it) => a + (it.text || '').length, 0);
+    return n >= 14 ? its.reduce((a, it) => a + it.box[2] - it.box[0], 0) / n / capsK(its) : 0;
+  };
+  /* Основная строка — та, на которую приходится больше всего знаков: на странице с длинной шапкой мелким шрифтом
+     медиана попадала между кеглями и основной текст выходил крупнее своего */
+  const charRef = vals => {
+    if (!vals.length) return 0;
+    let best = vals[0], bestN = 0;
+    for (const v of vals) {
+      const n = vals.reduce((a, q) => a + (Math.abs(q.cw / v.cw - 1) <= 0.08 ? q.n : 0), 0);
+      if (n > bestN) { bestN = n; best = v; }
+    }
+    const in_ = vals.filter(q => Math.abs(q.cw / best.cw - 1) <= 0.08);
+    return in_.reduce((a, q) => a + q.cw * q.n, 0) / in_.reduce((a, q) => a + q.n, 0);
+  };
+  const refCw = charRef(body.filter(it => it.t == null && !/^table$/i.test(it.label)).map(it => ({ cw: charW([it]), n: (it.text || '').length })).filter(v => v.cw > 0));
+  /* Кегль: по ширине знака относительно основной строки; короткой строке (меньше 14 знаков) — по высоте чернила,
+     ограниченной шагом строк (рамка изогнутой строки выше её шрифта). У текстового слоя кегль известен точно */
   let refPx = 0;
   const sizeOf = (its, role) => {
     const em = exact ? median(its.map(it => it.em)) : 0;
     const ih = median(its.map(it => it.ih)) || median(its.map(it => it.box[3] - it.box[1])) || medIh;
     const pitch = pitchOf(its) || its.pitch || ih * 1.3;
     const px = em ? em * 0.8 : Math.min(ih * 1.1, pitch / 1.15);
-    let r = px / (refPx || medIh);
-    if (!exact) {                     // высота рамки шумит на ±20%: близкий к тексту кегль — это текст;
-      if (r >= 0.8 && r <= 1.25) r = 1;                   // одиночная строка с высокой рамкой — обычно изгиб или подпись рядом, а не крупный шрифт
+    const cw = exact ? 0 : charW(its);
+    let r = cw && refCw ? cw / refCw : px / (refPx || medIh);
+    if (!exact) {                     // ширина знака шумит на ±10%: близкий к тексту кегль — это текст;
+      if (r >= 0.86 && r <= 1.16) r = 1;
       if (its.length === 1 && role === 'body') r = Math.min(r, 1.35);
     }
-    if (role === 'h' || role === 'title') r = Math.max(r, 1);
-    return Math.max(6, Math.min(36, Math.round(CONFIG.ocrBodyPt * Math.min(1.8, Math.max(0.7, r)) * (exact ? 1 : capsOf(its) ? 1.12 : 1) * 2) / 2));
+    // заголовок не меньше текста — кроме измеренного по знакам мелкого (шапка бланка, набранная прописными)
+    if ((role === 'h' || role === 'title') && !(cw && refCw && r < 0.8)) r = Math.max(r, 1);
+    return Math.max(6, Math.min(36, Math.round(CONFIG.ocrBodyPt * Math.min(1.8, Math.max(0.7, r)) * (exact ? 1 : cw && refCw ? 1 : capsOf(its) ? 1.12 : 1) * 2) / 2));
   };
   const flagged = (its, f) => { let a = 0, n = 0; for (const it of its) { n += it.text.length; if (it[f]) a += it.text.length; } return n > 0 && a * 10 >= n * 9; };
   const paraSpec = (its, label) => {
@@ -2370,6 +2733,9 @@ function buildPageFlow(layout) {
     return groups.map(g => {
       const p = paraSpec(g, 'List-Group');
       p.role = 'list';
+      if (g.length === 1) {                                 // одиночный пункт стоит на своём месте, а не по центру
+        p.align = 'left'; p.left = tw(g[0].box[0] - cx0); p.first = 0;
+      }
       if (g.length > 1) {                                  // висячий отступ: строки списка начинаются под текстом, а не под маркером
         const hang = median(g.slice(1).map(it => it.box[0])) || g[0].box[0];
         p.align = 'left'; p.left = tw(hang - cx0); p.first = tw(g[0].box[0] - hang);
@@ -2377,37 +2743,214 @@ function buildPageFlow(layout) {
       return p;
     });
   };
-  const tableEl = t => ({ kind: 'table', bbox: t.bbox, top: t.bbox[1], bottom: t.bbox[3], left: tw(t.bbox[0] - cx0), width: tw(t.bbox[2] - t.bbox[0]),
-    table: { cols: t.cols, boxed: t.boxed, rows: t.rows.map(r => ({ h: r.h, thick: r.thick, cells: (r.cells.length ? r.cells : [{ c: 0, span: t.cols.length, items: [] }]).map(c => {
-      const its = c.items.filter(live);
-      return { c: c.c, span: c.span || 1, items: its, text: its.length ? joinLayoutLines(its.map(it => it.text)) : '',
-               numeric: its.length > 0 && its.every(it => LAYOUT_NUMERIC.test(it.text)), size: its.length ? sizeOf(its) : CONFIG.ocrBodyPt,
-               bold: exact && its.length > 0 && its.every(it => it.bold) };
-    }) })) } });
+  const shadeOf = r => {                                  // заливка клетки с сервера: её прямоугольник накрывает не меньше половины клетки
+    let best = 0, level = 0;
+    for (const s of layout.shades || []) { const ov = overlap(s.box, r); if (ov >= 0.5 * area(r) && ov > best) { best = ov; level = s.level; } }
+    // серый тон — тройная шестнадцатеричная пара (одно число вышло бы синим)
+    return level > 0.3 ? (v => (v << 16) | (v << 8) | v)(Math.round(255 * Math.min(0.96, level + 0.04))) : 0;
+  };
+  /* В таблице кегль один: высота рамок строк шумит (перспектива фотографии, заливка строки, кривизна листа).
+     Крупным остаётся кегль немногих клеток (заголовок в теле таблицы), а не трети строк. В длинной таблице
+     (ведомость) крупная клетка — заголовок, только если вся её строка крупная и строка выше обычных: одиночные
+     высокие рамки в обычных строках — наклон и слияние строк на снимке, не кегль */
+  const unifyTable = el => {
+    const ests = el.table.rows.reduce((a, r) => a.concat(r.cells.filter(c => c.items.length).map(c => c.size)), []);
+    const base = median(ests), big = ests.filter(s => s >= 1.5 * base).length;
+    const rh = median(el.table.rows.map(r => r.h)) || 0, many = el.table.rows.length >= 8;
+    const titleRow = r => !many || rh && r.h >= 1.4 * rh && r.cells.filter(c => c.items.length).every(c => c.size >= 1.3 * base);
+    for (const r of el.table.rows) for (const c of r.cells) if (c.items.length) c.size = base && big <= 0.2 * ests.length && titleRow(r) ? c.size : base;
+  };
+  const tableEl = t => {
+    const rows = t.rows.map((r, ri) => {
+      const cells = r.cells.length ? r.cells : [{ c: 0, span: t.cols.length, items: [] }];
+      return { h: r.h, thick: r.thick, cells: cells.map((c, ci) => {
+        const its = c.items.filter(live);
+        return { c: c.c, span: c.span || 1, items: its, text: its.length ? joinLayoutLines(its.map(it => it.text)) : '',
+                 numeric: its.length > 0 && its.every(it => LAYOUT_NUMERIC.test(it.text)), size: its.length ? sizeOf(its) : CONFIG.ocrBodyPt,
+                 bold: exact && its.length > 0 && its.every(it => it.bold), pics: cellRects(t)[ri][ci].pics, fill: shadeOf(cellRects(t)[ri][ci].rect) };
+      }) };
+    });
+    // рамка без живого текста, рисунков и заливки (рамка печати, в которой весь текст скрыт её же рисунком) — не таблица
+    if (!rows.some(r => r.cells.some(c => c.items.length || c.pics.length || c.fill))) return null;
+    return { kind: 'table', bbox: t.bbox, top: t.bbox[1], bottom: t.bbox[3], left: tw(t.bbox[0] - cx0), width: tw(t.bbox[2] - t.bbox[0]), table: { cols: t.cols, boxed: t.boxed, rows } };
+  };
 
+  /* Строки блока, лежащие рядом по горизонтали (подпись | фамилия, адресат | дата), — разные колонки: полоса строк
+     делится по самому широкому просвету. Полосы во всю ширину делят блок на части. Строки блока, поставленные
+     по центру (наименование и адрес учреждения в шапке бланка, адресат), — не абзац: у соседних строк не совпадает
+     ни левый, ни правый край, и каждая остаётся своей строкой */
+  const splitSide = (its, centred) => {
+    const parts = [];
+    const width = (a, b) => Math.max(a.box[2] - a.box[0], b.box[2] - b.box[0]);
+    const aligned = (a, b) => Math.abs(a.box[0] - b.box[0]) <= 0.012 * width(a, b) + 2 || Math.abs(a.box[2] - b.box[2]) <= 0.012 * width(a, b) + 2;   // общий левый либо правый край
+    const sameRow = (a, b) => Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]) >= 0.6 * Math.max(3, Math.min(a.box[3] - a.box[1], b.box[3] - b.box[1]));   // части одной строки («___ 17.03.2026 № ___»): рамки заходят друг на друга больше чем наполовину
+    const widest = Math.max(...its.map(it => it.box[2] - it.box[0]));
+    const seq = its.slice().sort((x, y) => x.box[1] - y.box[1] || x.box[0] - y.box[0]);
+    const full = it => (it.box[2] - it.box[0]) >= 0.92 * widest;                 // строка, доведённая до края: абзац переносится по ней
+    // две такие строки подряд — абзац по центру; строка после двух таких — его последняя строка; иначе строки блока,
+    // поставленные по центру и не совпадающие краем, — не абзац (наименование и адрес учреждения, адресат)
+    const stack = (a, b) => !(full(a) && (full(b) || seq.indexOf(a) > 0 && full(seq[seq.indexOf(a) - 1]))) && centred && !aligned(a, b) && !sameRow(a, b);
+    let band = [];
+    const close = () => {
+      if (!band.length) return;
+      const bs = band.slice().sort((a, b) => a.box[0] - b.box[0]);
+      let cut = -1, gap = 0;
+      for (let i = 1; i < bs.length; i++) {
+        const g = bs[i].box[0] - bs[i - 1].box[2];
+        if (g > gap) { gap = g; cut = (bs[i].box[0] + bs[i - 1].box[2]) / 2; }
+      }
+      const left = bs.filter(it => it.box[2] <= cut - 0.2 * lh0), right = bs.filter(it => it.box[0] >= cut + 0.2 * lh0);
+      // просвет между колонками шире любого межсловного: в выключенной строке пробел растягивается до двух высот букв
+      if (gap >= 3 * lh0 && left.length && right.length && left.length + right.length === bs.length) parts.push({ cols: [left, right] });
+      // строки, поставленные одна под другой по центру, с наклоном листа заходят рамками друг на друга и попадают в одну полосу:
+      // если каждая начинается заметно ниже предыдущей и не совпадает с ней краем — это отдельные строки
+      else if (centred && bs.length > 1 && bs.every((it, i) => !i || stack(bs[i - 1], it) && it.box[1] > bs[i - 1].box[1] + 0.25 * (it.box[3] - it.box[1])))
+        bs.forEach(it => parts.push({ lines: [it] }));
+      else parts.push({ lines: bs.length > 1 ? bs : band });   // строки одной полосы — слева направо
+      band = [];
+    };
+    for (const it of its.slice().sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0])) {
+      if (band.length && it.box[1] >= Math.max(...band.map(u => u.box[3])) - 0.3 * (it.box[3] - it.box[1])) close();
+      band.push(it);
+    }
+    close();
+    const out = [];
+    for (const p of parts) {
+      const last = out[out.length - 1];
+      if (p.lines && last && last.lines && !stack(last.lines[last.lines.length - 1], p.lines[0])) last.lines = last.lines.concat(p.lines);   // соседние одиночные полосы — снова один абзац (строки по центру — не абзац)
+      else out.push(p);
+    }
+    return out;
+  };
+  /* В блоке с просветом почти в строку — границы абзацев (шапка бланка: наименование, адрес, исходящий номер).
+     Строки блока, поставленные по центру (наименование и адрес учреждения, адресат), — не абзац: у соседних строк
+     не совпадает ни левый, ни правый край, и каждая остаётся своей строкой. */
+  const splitGaps = its => {
+    // порядок строк не меняется: полосы идут сверху вниз, строки одной полосы — слева направо («На ____ от ____»);
+    // сортировка по высоте рамок меняла их местами из-за наклона строки
+    const ls = its, pitch = pitchOf(ls) || 1.3 * medIh, out = [[]];
+    const sameBand = (a, b) => Math.abs(a.box[1] - b.box[1]) <= 0.3 * (b.box[3] - b.box[1]) && b.box[0] - a.box[2] < 3 * lh0;
+    for (let i = 0; i < ls.length; i++) {
+      const a = ls[i - 1], c = ls[i];
+      if (i && (!!c.rr !== !!a.rr || (c.rr ? !sameBand(a, c) : c.box[1] - a.box[3] > 0.8 * pitch))) out.push([]);   // перечитанная строка — целая строка; на одной полосе такие строки — одна строка
+      out[out.length - 1].push(c);
+    }
+    return out;
+  };
   const flow = [], header = [], footer = [], emitted = new Set();
   for (const b of (layout.blocks || [])) {
     let its = (b.items || []).map(k => items[k]).filter(live);
-    if (/^picture$/i.test(b.label)) { flow.push({ kind: 'img', box: b.box, top: b.box[1], bottom: b.box[3] }); continue; }
+    // рисунки Indra уступают рисункам сервера (они полнее: печать, подпись, схема); без сервера остаются они
+    if (/^picture$/i.test(b.label)) { if (!(layout.pictures || []).length) flow.push({ kind: 'img', box: b.box, top: b.box[1], bottom: b.box[3] }); continue; }
     if (!its.length) continue;
     if (LAYOUT_RUNNING.test(b.label)) { (/header$/i.test(b.label) ? header : footer).push(paraSpec(its, b.label)); continue; }
     const inTable = its.filter(it => it.t != null);
     if (inTable.length && inTable.length >= its.length * 0.5) {   // блок таблицы: таблица целиком, остаток строк — абзацем
       for (const ti of [...new Set(inTable.map(it => it.t))].sort((a, b) => a - b)) {
-        if (!emitted.has(ti) && tables[ti]) { emitted.add(ti); flow.push(tableEl(tables[ti])); }
+        if (emitted.has(ti) || !tables[ti]) continue;
+        emitted.add(ti);
+        const el = tableEl(tables[ti]);
+        if (el) flow.push(el);
       }
       its = its.filter(it => it.t == null);
       if (!its.length) continue;
     }
-    if (/^list-group$/i.test(b.label)) flow.push(...listParas(its));
-    else flow.push(paraSpec(its, b.label));
+    // блок из двух и больше строк с маркерами («1. …», «2. …») — список: каждый пункт своим абзацем
+    if (/^list-group$/i.test(b.label) || its.filter(it => LAYOUT_LIST_MARK.test(it.text)).length >= 2) { flow.push(...listParas(its)); continue; }
+    // центр строк блока — медиана; блок центрирован, когда большинство строк стоит по нему
+    const cs = its.map(it => (it.box[0] + it.box[2]) / 2).sort((a, b) => a - b);
+    const mid = cs.length ? (cs[(cs.length - 1) >> 1] + cs[cs.length >> 1]) / 2 : 0;
+    const centres = its.length >= 2 && its.filter(it => Math.abs((it.box[0] + it.box[2]) / 2 - mid) <= 0.35 * lh0).length >= 0.6 * its.length;
+    for (const part of splitSide(its, centres)) {
+      if (part.cols) { for (const ls of part.cols) flow.push(paraSpec(ls, b.label)); continue; }   // соседние абзацы: колонки соберёт следующий проход
+      for (const ls of splitGaps(part.lines)) flow.push(paraSpec(ls, b.label));
+    }
   }
-  tables.forEach((t, ti) => { if (!emitted.has(ti) && t.rows.some(r => r.cells.length)) flow.push(tableEl(t)); });
-  for (const pic of (layout.pictures || [])) {              // рисунок — перед первым элементом ниже его центра, с общим горизонталям перекрытием
-    const cy = (pic[1] + pic[3]) / 2;
+  // таблица из блока: элемент, лежащий над ней целиком (суммы строк, закрытых на снимке книгой), идёт в блоке
+  // после таблицы — в потоке он раньше неё
+  for (let i = flow.length - 1; i >= 0; i--) {
+    const el = flow[i];
+    if (el.kind !== 'table') continue;
+    const above = [];
+    for (let j = i + 1; j < flow.length && flow[j].kind !== 'table' && flow[j].bottom <= el.top + 0.5 * lh0; j++) above.push(flow[j]);
+    if (above.length) { flow.splice(i + 1, above.length); flow.splice(i, 0, ...above); }
+  }
+  tables.forEach((t, ti) => {                          // таблица вне блоков — на своём месте по высоте
+    if (emitted.has(ti) || !t.rows.some(r => r.cells.length)) return;
+    const el = tableEl(t);
+    if (!el) return;
     let at = flow.length;
-    for (let i = 0; i < flow.length; i++) if (flow[i].top > cy && Math.min(flow[i].right || Infinity, pic[2]) >= Math.max(flow[i].leftPx || 0, pic[0])) { at = i; break; }
-    flow.splice(at, 0, { kind: 'img', box: pic, top: pic[1], bottom: pic[3] });
+    for (let i = 0; i < flow.length; i++) if (flow[i].top >= t.bbox[3] - 0.5 * lh0) { at = i; break; }
+    flow.splice(at, 0, el);
+  });
+  for (const g of kept.slice().sort((a, b) => a.box[1] - b.box[1])) {   // рисунок — перед первым элементом ниже его центра
+    if (g.inCell) continue;                           // рисунок в клетке таблицы вставляется в клетку
+    const cy = (g.box[1] + g.box[3]) / 2;
+    let at = flow.length;
+    for (let i = 0; i < flow.length; i++) if (flow[i].top > cy) { at = i; break; }
+    flow.splice(at, 0, { kind: 'img', box: g.box, top: g.box[1], bottom: g.box[3] });
+  }
+  /* Колонки: абзацы, лежащие рядом (шапка бланка в две колонки, адресат | дата, подпись | фамилия), уходят в таблицу
+     без рамок — иначе правая колонка окажется ниже левой. В отрезке абзацев и рисунков между таблицами ищется пара
+     соседних по высоте элементов с просветом (пару начинают абзацы и рисунки высотой в строку-две — строки, которые
+     движок не прочитал); затем колонки принимают элементы сверху вниз, пока те не заходят на чужую колонку,
+     не заголовок и не отстают от низа колонок больше чем на полторы строки */
+  const xRange = p => p.xr || (p.xr = p.items ? [Math.min(...p.items.map(it => it.box[0])), Math.max(...p.items.map(it => it.box[2]))] : [p.box[0], p.box[2]]);
+  const seed = e => e.kind === 'p' || e.box[3] - e.box[1] <= 2.5 * lh0;
+  const colX = col => [Math.min(...col.map(p => xRange(p)[0])), Math.max(...col.map(p => xRange(p)[1]))];
+  const byTop = (a, b) => a.top - b.top || xRange(a)[0] - xRange(b)[0];
+  const colsEl = cols => {
+    for (const c of cols) c.sort(byTop);
+    const xs = cols.map(colX), x0 = Math.min(...xs.map(v => v[0])), x1 = Math.max(...xs.map(v => v[1])), pad = tw(2.2 * lh0);
+    // pad — запас ширины каждой клетки: шрифт документа шире шрифта снимка, текст колонки не должен переноситься
+    return { kind: 'cols', cols, x0, x1, left: tw(x0 - cx0), width: tw(x1 - x0), shares: [xs[1][0] - x0, x1 - xs[1][0]], pad,
+      cellLeft: [0, tw(xs[1][0] - x0) + pad], top: Math.min(...cols.map(c => c[0].top)), bottom: Math.max(...cols.map(c => c[c.length - 1].bottom)) };
+  };
+  const inColumns = seg => {
+    const groups = [];
+    let buf = seg.slice();
+    while (buf.length >= 2) {
+      const ls = buf.slice().sort(byTop);
+      let pair = null;
+      for (let j = 1; j < ls.length && !pair; j++) for (let i = 0; i < j && !pair; i++) {
+        const a = ls[i], b = ls[j];
+        if (!seed(a) || !seed(b) || b.top > a.bottom - 0.3 * lh0 || a.top > b.bottom - 0.3 * lh0) continue;   // не рядом по высоте
+        if (xRange(b)[0] >= xRange(a)[1] + 3 * lh0 || xRange(a)[0] >= xRange(b)[1] + 3 * lh0) {
+          pair = xRange(a)[0] <= xRange(b)[0] ? [a, b] : [b, a];                          // просвет между ними шире любого пробела
+        }
+      }
+      if (!pair) break;
+      const cols = [[pair[0]], [pair[1]]];
+      let bottom = Math.max(pair[0].bottom, pair[1].bottom);
+      const top0 = Math.min(pair[0].top, pair[1].top) - 0.5 * lh0;
+      const rest = ls.filter(e => e !== pair[0] && e !== pair[1] && e.top >= top0);   // колонки растут вниз: что выше пары, им не принадлежит
+      let cut = 0;
+      for (; cut < rest.length; cut++) {
+        const el = rest[cut], [x0, x1] = xRange(el), [lx0, lx1] = colX(cols[0]), [rx0, rx1] = colX(cols[1]);
+        const ci = x1 <= rx0 - 1.5 * lh0 ? 0 : x0 >= lx1 + 1.5 * lh0 ? 1 : -1;
+        if (ci < 0 || el.role === 'h' || el.role === 'title' || el.top > bottom + 1.5 * lh0) break;
+        cols[ci].push(el);
+        bottom = Math.max(bottom, el.bottom);
+      }
+      const members = new Set(cols[0].concat(cols[1]));
+      groups.push({ el: colsEl(cols), members });
+      buf = ls.filter(e => !members.has(e));
+    }
+    // порядок потока сохраняется: колонки встают на место своего первого элемента (рисунок подписи не прыгает выше строки)
+    const out = [];
+    for (const e of seg) {
+      const g = groups.find(q => q.members.has(e));
+      if (g) { if (!g.done) { g.done = true; out.push(g.el); } } else out.push(e);
+    }
+    return out;
+  };
+  {
+    const out = [], seg = [];
+    const flush = () => { if (seg.length) { out.push(...(seg.length >= 2 ? inColumns(seg) : seg)); seg.length = 0; } };
+    for (const el of flow) { if (el.kind === 'p' || el.kind === 'img') seg.push(el); else { flush(); out.push(el); } }
+    flush();
+    flow.length = 0;
+    flow.push(...out);
   }
 
   const merged = exact ? flow.slice() : [];
@@ -2416,12 +2959,16 @@ function buildPageFlow(layout) {
   const g0 = median(flow.filter(e => e.kind === 'p' && e.items.length >= 2).map(e => median(e.items.slice(1).map((it, i) => it.box[1] - e.items[i].box[3])))) || 0.3 * medIh;
   if (!exact) {
     for (const el of flow) {
+      if (el.kind === 'cols') { merged.push(el); continue; }   // колонки не сливаются ни с чем
       const prev = merged[merged.length - 1];
       let join = false;
       if (prev && prev.kind === 'p' && el.kind === 'p') {
         const gap = el.top - prev.bottom, last = prev.items[prev.items.length - 1], first = el.items[0];
         const sameColumn = Math.abs(first.box[0] - prev.items[0].box[0]) <= 0.04 * W || Math.abs(first.box[0] - last.box[0]) <= 0.04 * W;
-        if (prev.role === 'body' && el.role === 'body' && prev.align === el.align && Math.abs(prev.size - el.size) <= 1 && gap <= 1.3 * (g0 + medIh) && sameColumn
+        // через просвет почти в строку (граница абзацев внутри блока) абзацы не сливаются
+        const near = gap <= 0.8 * (pitchOf(prev.items) || 1.3 * medIh);
+        const newItem = LAYOUT_LIST_MARK.test(el.text) || first.rr || last.rr;                   // следующий пункт списка («2. …») — новый абзац
+        if (prev.role === 'body' && el.role === 'body' && !newItem && prev.align === el.align && Math.abs(prev.size - el.size) <= 1 && gap <= 1.3 * (g0 + medIh) && sameColumn && near
             && (last.box[2] >= cx1 - 0.08 * contentW || /^[a-zа-яё,;)]/.test(el.text))) join = true;
         else if (prev.role === el.role && el.role !== 'body' && el.role !== 'list' && gap <= 0.9 * medIh && first.box[2] > last.box[0] && first.box[0] < last.box[2]) join = true;
       }
@@ -2432,7 +2979,7 @@ function buildPageFlow(layout) {
     merged.forEach(el => {
       const t = (el.text || '').trim();
       if (el.kind === 'p' && el.role === 'body' && el.items.length === 1 && !LAYOUT_LIST_MARK.test(t) && t.length <= 70
-          && el.items[0].box[2] - el.items[0].box[0] < 0.6 * contentW && !/[.!?;…:]$/.test(t) && isTitleLike(t)) {
+          && !el.items[0].rr && el.items[0].box[2] - el.items[0].box[0] < 0.6 * contentW && !/[.!?;…:]$/.test(t) && isTitleLike(t)) {
         el.role = 'h'; el.bold = true;
       }
     });
@@ -2449,12 +2996,20 @@ function buildPageFlow(layout) {
   };
   // основной текст — по шагу строк многострочных абзацев; затем кегли и интервалы (просвет сверх обычного межстрочного)
   if (!exact) {
-    const refPitch = median(merged.filter(e => e.kind === 'p' && e.role === 'body' && e.items.length >= 3 && alignmentOf(e.items) !== 'center').map(e => pitchOf(e.items)));
-    if (refPitch) refPx = refPitch / 1.3;
+    // высота чернила основной строки — та же мера, что у коротких строк (высота, ограниченная шагом её абзаца):
+    // шаг многострочных абзацев подводил, когда текст набран с большим интервалом или абзаца всего два
+    const inkPx = [];
+    for (const e of merged) {
+      if (e.kind !== 'p' || e.role !== 'body' || LAYOUT_RUNNING.test(e.label)) continue;
+      const p = pitchOf(e.items);
+      for (const it of e.items) inkPx.push(Math.min((it.ih || medIh) * 1.1, (p || Infinity) / 1.15));
+    }
+    refPx = median(inkPx);
+    const pitchRef = median(merged.filter(e => e.kind === 'p' && e.role === 'body' && e.items.length >= 2).map(e => pitchOf(e.items)));
     merged.forEach((el, i) => {               // одиночной строке шаг дают соседи: шрифт не выше расстояния до соседней строки
       if (el.kind !== 'p' || el.items.length !== 1) return;
       const prev = merged[i - 1], next = merged[i + 1];
-      const far = 2.2 * (refPitch || 2.5 * medIh);
+      const far = 2.2 * (pitchRef || 2.5 * medIh);
       const d = [prev && prev.items && prev.items.length ? el.top - prev.items[prev.items.length - 1].box[1] : 0,
                  next && next.items && next.items.length ? next.items[0].box[1] - el.top : 0].filter(v => v > 0.6 * medIh && v <= far);
       if (d.length) el.items.pitch = Math.min(...d);
@@ -2462,22 +3017,30 @@ function buildPageFlow(layout) {
     if (refPx) for (const el of merged) {
       if (el.kind === 'p') el.size = sizeOf(el.items, el.role);
       else if (el.kind === 'table') for (const r of el.table.rows) for (const c of r.cells) if (c.items.length) c.size = sizeOf(c.items, 'cell');
+      else if (el.kind === 'cols') for (const c of el.cols) for (const p of c) if (p.items) p.size = sizeOf(p.items, p.role);
       if (el.kind === 'img') el.size = CONFIG.ocrBodyPt;
     }
+    for (const el of merged) if (el.kind === 'table') unifyTable(el);
     if (refPx) for (const p of header.concat(footer)) p.size = sizeOf(p.items, 'cell');
   }
   const headerBottom = header.length ? Math.max(...header.map(p => p.bottom)) : 0;
   merged.forEach((el, i) => {
-    const box0 = el.box || el.bbox || el.items[0].box;
+    const box0 = el.box || el.bbox || (el.items && el.items[0].box) || [el.x0, 0, el.x1, 0];
     el.leftPx = el.items ? Math.min(...el.items.map(it => it.box[0])) : box0[0];
     el.right = el.items ? Math.max(...el.items.map(it => it.box[2])) : box0[2];
     if (el.kind === 'img') { el.left = tw(el.box[0] - cx0); el.width = tw(el.box[2] - el.box[0]); }
+    if (el.kind === 'cols') {                          // интервалы внутри колонки — от предыдущего абзаца этой же колонки
+      for (const c of el.cols) c.forEach((p, j) => { p.inside = j ? tw(Math.max(0, p.top - c[j - 1].bottom - g0)) : 0; });
+    }
     const prev = merged[i - 1];
     el.before = prev ? tw(Math.max(0, el.top - prev.bottom - g0))
                      : (headerBottom ? Math.min(4000, Math.max(0, tw(el.top - headerBottom) - 600)) : 0);
     if (el.kind === 'table') el.before = Math.max(el.before, 60);
   });
-  return { header: joinStacked(header), footer: joinStacked(footer), flow: merged, landscape: W > H, ptPerPx, width: W, height: H };
+  // рамка вокруг текста — рамка бланка: в документе она станет границей страницы
+  const fr = layout.frame;
+  const frame = !!fr && body.length > 0 && body.every(it => it.box[0] >= fr[0] - lh0 && it.box[2] <= fr[2] + lh0 && it.box[1] >= fr[1] - lh0 && it.box[3] <= fr[3] + lh0);
+  return { header: joinStacked(header), footer: joinStacked(footer), flow: merged, landscape: W > H, ptPerPx, width: W, height: H, frame };
 }
 
 /* Поток текстовых страниц PDF (текстовый слой) в тех же элементах: строка — абзац, «## …» — заголовок */
@@ -2490,20 +3053,33 @@ function textPageFlow(text) {
   return flow.length ? { header: [], footer: [], flow, landscape: false, ptPerPx: 0.4 } : null;
 }
 
-/* Рисунки вырезаем из страницы, пока её холст жив: страницы не нужно держать в памяти до сборки DOCX */
-function cutPictures(flow, canvas) {
-  if (!flow || !canvas) return flow;
-  for (const el of flow.flow) {
-    if (el.kind !== 'img' || !el.box) continue;
+/* Рисунки вырезаем из страницы, пока её растр доступен (холст или ImageBitmap): страницы не нужно держать
+   в памяти до сборки DOCX. Кроме рисунков потока вырезаем рисунки в клетках таблиц */
+function cutPictures(flow, source) {
+  if (!flow || !source) return flow;
+  const cut = el => {
+    if (!el.box || el.img || el.skip) return;
     const x = Math.round(el.box[0]), y = Math.round(el.box[1]);
     const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.min(canvas.width - x, Math.round(el.box[2]) - x));
-    c.height = Math.max(1, Math.min(canvas.height - y, Math.round(el.box[3]) - y));
-    if (x < 0 || y < 0 || c.width < 3 || c.height < 3) { el.skip = true; continue; }
-    c.getContext('2d').drawImage(canvas, x, y, c.width, c.height, 0, 0, c.width, c.height);
-    el.img = c;
+    c.width = Math.max(1, Math.min(source.width - x, Math.round(el.box[2]) - x));
+    c.height = Math.max(1, Math.min(source.height - y, Math.round(el.box[3]) - y));
+    if (x < 0 || y < 0 || c.width < 3 || c.height < 3) { el.skip = true; releaseCanvas(c); return; }
+    c.getContext('2d').drawImage(source, x, y, c.width, c.height, 0, 0, c.width, c.height);
+    el.img = c; el.w = c.width; el.h = c.height;
+  };
+  for (const el of flow.flow) {
+    if (el.kind === 'img') cut(el);
+    else if (el.kind === 'table') for (const r of el.table.rows) for (const c of r.cells) for (const p of c.pics || []) cut(p);
+    else if (el.kind === 'cols') for (const c of el.cols) for (const p of c) if (p.kind === 'img') cut(p);
   }
   return flow;
+}
+
+/* Ключ строки для поиска общего колонтитула: номер страницы — любой (цифры скрыты), название с номером — без номера;
+   суммы и даты («234,75», «1 174 800») — сами по себе: в графе ведомости на каждой странице свои */
+function runningKey(text) {
+  const t = String(text).toLowerCase().replace(/\s+/g, ' ').trim();
+  return /\d[.,]\d|\d\s\u00a0?\d{3}(?!\d)/.test(t) ? t : t.replace(/\d+/g, '#');
 }
 
 /* Колонтитул повторяется от страницы к странице: строка у верхнего или нижнего края, одинаковая (цифры не в счёт)
@@ -2515,10 +3091,10 @@ function unifyRunning(layouts) {
   for (const L of pages) {
     const H = L.height || 1;
     for (const it of L.items || []) {
-      if (!it.text || !it.box) continue;
+      if (!it.text || !it.box || it.pic || Number.isInteger(it.t)) continue;   // строка таблицы — не колонтитул
       const cy = (it.box[1] + it.box[3]) / 2;
       const zone = cy < 0.14 * H ? 'Page-Header' : cy > 0.86 * H ? 'Page-Footer' : null;
-      if (zone) (seen[zone + '|' + it.text.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim()] = seen[zone + '|' + it.text.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim()] || []).push([L, it, zone]);
+      if (zone) (seen[zone + '|' + runningKey(it.text)] = seen[zone + '|' + runningKey(it.text)] || []).push([L, it, zone]);
     }
   }
   for (const key of Object.keys(seen)) {
@@ -2596,11 +3172,11 @@ function layoutFromFrags(frags, k, canvas) {
 function layoutFromTextLayer(res, canvas) {
   const byIndex = new Map();
   (res.lines || []).forEach((l, i) => { const box = normalizeBox(l.box); if (box) byIndex.set(i, { i, box, conf: 100, ang: 0, ih: 0.8 * (Number(l.em) || 0), em: Number(l.em) || 0,
-    bold: !!l.bold, italic: !!l.italic, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, drop: !l.text, text: String(l.text || '') }); });
+    bold: !!l.bold, italic: !!l.italic, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, pic: !!l.pic, drop: !l.text, text: String(l.text || '') }); });
   const litems = [...byIndex.values()];
   const blocks = (res.blocks || []).map(b => { const box = normalizeBox(b.bbox); return box ? { label: String(b.label || ''), box, items: (b.lines || []).filter(k => byIndex.has(k)) } : null; }).filter(Boolean);
   blocks.forEach((b, bi) => b.items.forEach(k => { byIndex.get(k).block = bi; byIndex.get(k).label = b.label; }));
-  return { width: canvas.width, height: canvas.height, items: litems, blocks, tables: layoutTables(res.tables, byIndex), pictures: (res.pictures || []).map(normalizeBox).filter(Boolean), exact: true };
+  return { width: canvas.width, height: canvas.height, items: litems, blocks, tables: layoutTables(res.tables, byIndex), pictures: layoutPictures(res.pictures), frame: normalizeBox(res.frame), shades: layoutShades(res.shades), exact: true };
 }
 
 async function engineLayout(canvas, frags) {
@@ -2629,13 +3205,53 @@ async function pdfPageLayout(page) {
   } catch (e) { releaseCanvas(canvas); throw e; }
 }
 
+/* Страница PDF с текстовым слоем → заготовка для DOCX: макет (строки собирает движок, таблицы и рисунки —
+   по растру страницы) и сжатый растр, из которого потом вырезаются рисунки. Макет не построился — страница картинкой */
+async function textPageSpec(pdf, pageNum, index, total) {
+  updateFileProgress(index, ((pageNum - 0.5) / total) * 100, `Стр. ${pageNum}/${total}: макет...`);
+  const spec = { layout: null, linesAsPics: false };
+  try {
+    const pl = await pdfPageLayout(await pdf.getPage(pageNum));
+    try { spec.blob = await canvasToBlob(pl.canvas, 'image/jpeg', CONFIG.jpegQuality); spec.width = pl.canvas.width; spec.height = pl.canvas.height; }
+    finally { releaseCanvas(pl.canvas); }
+    spec.layout = pl.layout;
+  } catch (e) {
+    if (stopRequested) throw e;
+    console.warn(`Макет стр. ${pageNum} не построен, страница — картинкой:`, e.message);
+    const c = await renderPageAdaptive(pdf, pageNum, 2500);
+    try { spec.blob = await canvasToBlob(c, 'image/jpeg', CONFIG.jpegQuality); spec.width = c.width; spec.height = c.height; }
+    finally { releaseCanvas(c); }
+  }
+  return spec;
+}
+
+/* Растр страницы для вырезки рисунков: декодированный образ (холст — только если браузер его не декодирует) */
+async function pageSource(blob) {
+  try { return await createImageBitmap(blob); } catch (e) { return loadImageToCanvas(blob); }
+}
+
+/* Заготовки страниц → страницы для createLayoutDocx: общие колонтитулы, поток каждой страницы
+   и вырезанные из её растра рисунки (растр после этого освобождается). Страница без потока остаётся картинкой */
+async function layoutPages(specs) {
+  unifyRunning(specs.map(s => s.layout));
+  const pages = [];
+  for (const spec of specs) {
+    throwIfStopped();
+    const flow = spec.blob && spec.layout ? buildPageFlow(spec.layout, { linesAsPics: !!spec.linesAsPics }) : null;
+    if (!flow) { if (spec.blob) pages.push({ blob: spec.blob, width: spec.width, height: spec.height }); continue; }
+    const src = await pageSource(spec.blob);
+    try { pages.push({ flow: cutPictures(flow, src) }); } finally { if (src.close) src.close(); else releaseCanvas(src); }
+  }
+  return pages;
+}
+
 /* DOCX из потоков страниц: страницы идут с разрывом, страницы с разными колонтитулами — разделами.
    Страница без потока (nothing recognized) выходит картинкой во всю полосу */
 async function createLayoutDocx(pages, opts = {}) {
   requireLib(typeof JSZip !== 'undefined', 'JSZip');
   pages = pages.filter(Boolean);
   if (!pages.length) throw new Error('Нет страниц для создания DOCX');
-  for (const pg of pages) cutPictures(pg.flow, pg.canvas);
+  for (const pg of pages) cutPictures(pg.flow, pg.canvas || pg.bitmap);   // вырезано заранее — не повторяется
   const zip = new JSZip();
   const media = zip.folder('word').folder('media');
   const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
@@ -2670,8 +3286,15 @@ async function createLayoutDocx(pages, opts = {}) {
     rels.push(`<Relationship Id="${id}" Type="${REL}image" Target="media/${name}"/>`);
     return { id, name };
   };
+  const ctx = { fit: 1, gap: 1 };                      // вписывание страницы в лист: множитель кегля и рисунков, доля интервалов
+  const half = v => Math.round(v * 2) / 2;
+  const scaled = p => ctx.fit === 1 ? p : Object.assign({}, p, { size: Math.max(6, half(p.size * ctx.fit)), line: p.line * ctx.fit });
+  const beforeOf = el => Math.round((el.before || 0) * ctx.gap);
+  const colWidths = el => el.table.cols.map(f => Math.max(280, Math.round(Math.min(el.width, DOCX_TEXT_W) * f)));
+  // рисунок в клетке (печать, подпись, фото) — в масштабе страницы и не шире клетки
+  const cellPicK = (p, cw, pt) => Math.min(pt * 12700, (cw - 120) * 635 / Math.max(1, p.w), 2.2 * DOCX_TEXT_W * 635 / Math.max(1, p.h)) * ctx.fit;
   const tableXml = (el, pt) => {
-    const t = el.table, widths = t.cols.map(f => Math.max(280, Math.round(Math.min(el.width, DOCX_TEXT_W) * f)));
+    const t = el.table, widths = colWidths(el);
     const total = widths.reduce((a, b) => a + b, 0), colsN = widths.length;
     const b_ = (tag, on, sz) => `<w:${tag} w:val="${on ? 'single' : 'none'}" w:sz="${sz || 4}" w:space="0" w:color="auto"/>`;
     let xml = `<w:tbl><w:tblPr><w:tblW w:w="${total}" w:type="dxa"/><w:tblInd w:w="${Math.max(0, el.left)}" w:type="dxa"/>` +
@@ -2687,15 +3310,105 @@ async function createLayoutDocx(pages, opts = {}) {
         expect = c.c + c.span;
       }
       if (expect < colsN) cells.push({ c: expect, span: colsN - expect, text: '' });
-      xml += `<w:tr><w:trPr><w:trHeight w:val="${Math.round((r.h || 0) * pt * 20)}" w:hRule="atLeast"/></w:trPr>`;
+      xml += `<w:tr><w:trPr><w:trHeight w:val="${Math.round((r.h || 0) * pt * 20 * ctx.fit)}" w:hRule="atLeast"/></w:trPr>`;
       for (const c of cells) {
+        const cw = widths.slice(c.c, c.c + c.span).reduce((a, b) => a + b, 0);
         const bottom = r.thick ? '<w:tcBorders><w:bottom w:val="single" w:sz="18" w:space="0" w:color="auto"/></w:tcBorders>' : '';
-        xml += `<w:tc><w:tcPr><w:tcW w:w="${widths.slice(c.c, c.c + c.span).reduce((a, b) => a + b, 0)}" w:type="dxa"/>${c.span > 1 ? `<w:gridSpan w:val="${c.span}"/>` : ''}${bottom}<w:vAlign w:val="center"/></w:tcPr>` +
-               paraXml({ text: c.text || '', size: c.size || CONFIG.ocrBodyPt, align: c.numeric ? 'right' : 'left', before: 0, after: 0, bold: !!c.bold }) + `</w:tc>`;
+        const shd = c.fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${c.fill.toString(16).padStart(6, '0')}"/>` : '';   // заливка клетки (шапка, полоса таблицы)
+        const imgs = (c.pics || []).filter(p => p.media).map(p => {
+          const k = cellPicK(p, cw, pt);
+          return `<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>${drawing(p.media.id, p.media.name, Math.round(p.w * k), Math.round(p.h * k))}</w:p>`;
+        }).join('');
+        xml += `<w:tc><w:tcPr><w:tcW w:w="${cw}" w:type="dxa"/>${c.span > 1 ? `<w:gridSpan w:val="${c.span}"/>` : ''}${bottom}${shd}<w:vAlign w:val="center"/></w:tcPr>` +
+               paraXml(scaled({ text: c.text || '', size: c.size || CONFIG.ocrBodyPt, align: c.numeric ? 'right' : 'left', before: 0, after: 0, bold: !!c.bold })) + imgs + `</w:tc>`;
       }
       xml += '</w:tr>';
     });
     return xml + '</w:tbl>';
+  };
+  /* Колонки (шапка бланка, подпись | фамилия) — строка таблицы без рамок; ширины — по взаимному расположению
+     колонок плюс запас на поля клетки. Отступ абзаца считается от края своей клетки */
+  const colCells = el => {
+    const sum = el.shares.reduce((a, b) => a + b, 0) || 1;
+    return el.shares.map(v => Math.max(280, Math.round(el.width * v / sum) + (el.pad || 0)));
+  };
+  // отступ абзаца в клетке оставляет тексту не меньше 60% ширины клетки: обрывки строк, начавшиеся далеко
+  // справа, иначе переносились бы по букве
+  const inCell = (p, el, i) => Math.min(Math.max(0, p.left - el.left - (el.cellLeft || [0, 0])[i] - 57), 0.4 * Math.max(0, colCells(el)[i] - 114));
+  const colPicK = (p, cw, pt) => Math.min(pt * 12700, (cw - 114) * 635 / Math.max(1, p.w)) * ctx.fit;
+  const colsXml = (el, pt) => {
+    const widths = colCells(el);
+    const none = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(t => `<w:${t} w:val="none" w:sz="0" w:space="0" w:color="auto"/>`).join('');
+    let xml = `<w:tbl><w:tblPr><w:tblW w:w="${widths.reduce((a, b) => a + b, 0)}" w:type="dxa"/><w:tblInd w:w="${Math.max(0, el.left)}" w:type="dxa"/>` +
+      `<w:tblBorders>${none}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="57" w:type="dxa"/><w:right w:w="57" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
+      `<w:tblGrid>${widths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr>`;
+    el.cols.forEach((c, i) => {
+      xml += `<w:tc><w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>`;
+      xml += c.map(p => p.kind === 'img' && p.media
+        ? `<w:p><w:pPr><w:spacing w:before="${Math.round((p.inside || 0) * ctx.gap)}" w:after="0"/></w:pPr>` +
+          `${drawing(p.media.id, p.media.name, Math.round(p.w * colPicK(p, widths[i], pt)), Math.round(p.h * colPicK(p, widths[i], pt)))}</w:p>`
+        : p.kind === 'img' ? ''
+        : paraXml(Object.assign(scaled(p), { left: inCell(p, el, i), before: Math.round((p.inside || 0) * ctx.gap) }))).join('');
+      xml += '</w:tc>';
+    });
+    return xml + '</w:tr></w:tbl>';
+  };
+  /* Высота страницы в твипах — оценка по переносам (шрифт документа меряется на холсте): чтобы решить,
+     вписывается ли исходная страница в лист или её нужно уменьшить */
+  const lineTw = size => size * 1.15 * 20;
+  const wrapN = (text, size, bold, widthTw) => !text ? 1 : wrapText(text, size, Math.max(200, widthTw) / 20 / 1.06, bold, LAYOUT_FAMILY).length;
+  const estFlow = pg => {
+    const pt = pg.flow.ptPerPx, sc = v => Math.max(6, half(v * ctx.fit));
+    const paraH = (p, widthTw) => wrapN(p.text, sc(p.size), p.bold, (widthTw == null ? DOCX_TEXT_W - (p.left || 0) : widthTw) + (p.first < 0 ? -p.first : 0))
+      * Math.max((p.line || 0) * ctx.fit, lineTw(sc(p.size)));
+    const gaps = { v: 0 };
+    let total = 0;
+    for (const part of ['header', 'footer']) for (const p of pg.flow[part]) total += lineTw(sc(p.size)) + 120;
+    const cellH = (c, cw) => wrapN(c.text, sc(c.size || CONFIG.ocrBodyPt), !!c.bold, cw - 114) * lineTw(sc(c.size || CONFIG.ocrBodyPt))
+      + (c.pics || []).reduce((a, p) => a + (p.w ? p.h * cellPicK(p, cw, pt) / 635 : 0), 0);
+    for (const el of pg.flow.flow) {
+      gaps.v += el.before || 0;
+      let h = 0;
+      if (el.kind === 'p') h = paraH(el);
+      else if (el.kind === 'img') h = el.img ? Math.max(lineTw(11), el.img.height * Math.min(pt * 12700, DOCX_TEXT_W / 20 * 12700 / Math.max(1, el.img.width)) * ctx.fit / 635) : 0;
+      else if (el.kind === 'table') {
+        const widths = colWidths(el);
+        for (const r of el.table.rows) {
+          const cells = [];                              // как в tableXml: пустые колонки между клетками — тоже клетки
+          let expect = 0, content = 0;
+          for (const c of r.cells) {
+            if (c.c > expect) cells.push({ c: expect, span: c.c - expect, text: '' });
+            cells.push(c);
+            expect = c.c + c.span;
+          }
+          if (expect < widths.length) cells.push({ c: expect, span: widths.length - expect, text: '' });
+          for (const c of cells) content = Math.max(content, cellH(c, widths.slice(c.c, c.c + c.span).reduce((a, b) => a + b, 0)));
+          h += Math.max((r.h || 0) * pt * 20 * ctx.fit, content);
+        }
+      } else if (el.kind === 'cols') {
+        const widths = colCells(el);                     // перенос внутри колонки — по ширине её клетки
+        h = Math.max(0, ...el.cols.map((c, i) => c.reduce((a, p) => {
+          gaps.v += p.inside || 0;
+          return a + (p.inside || 0) * ctx.gap + (p.items ? paraH(p, widths[i] - 114 - inCell(p, el, i))
+            : p.img ? Math.max(lineTw(11), p.h * colPicK(p, widths[i], pt) / 635) : 0);
+        }, 0)));
+      }
+      total += (el.before || 0) * ctx.gap + h;
+    }
+    return { total, gaps: gaps.v };
+  };
+  /* Страница источника — одна страница документа: не влезая, сначала сжимаются интервалы, затем пропорционально
+     кегль и рисунки (не ниже 55%). Очень длинная таблица может перейти на следующий лист — это её естественный вид */
+  const fitPage = pg => {
+    const flow = pg.flow, avail = (flow.landscape ? 9638 : 14570) * 0.97;
+    let e = estFlow(pg);
+    if (e.total <= avail) return;
+    flow.gapScale = Math.max(0.25, Math.min(1, (avail - (e.total - e.gaps)) / Math.max(1, e.gaps)));
+    ctx.gap = flow.gapScale;
+    e = estFlow(pg);
+    ctx.gap = 1;
+    if (e.total <= avail) return;
+    flow.fit = Math.max(0.6, Math.min(1, (avail - e.gaps) / Math.max(1, e.total - e.gaps)));   // мельче 60% — лучше перейти на следующий лист
   };
   const imagePage = async pg => {                  // страница, с которой не снято ничего, кроме самой картинки
     try {
@@ -2708,20 +3421,33 @@ async function createLayoutDocx(pages, opts = {}) {
   };
   const pageXml = async pg => {
     if (!pg.flow) { const one = await imagePage(pg); return one ? [one] : []; }
+    ctx.fit = pg.flow.fit || 1;
+    ctx.gap = pg.flow.gapScale || 1;
     const out = [];
+    for (const el of pg.flow.flow) if (el.kind === 'table' || el.kind === 'cols') {   // рисунки клеток и колонок уходят в медиатеку до сборки таблицы
+      const pics = el.kind === 'table' ? el.table.rows.reduce((a, r) => a.concat(...r.cells.map(c => c.pics || [])), []) : el.cols.reduce((a, c) => a.concat(c.filter(p => p.kind === 'img')), []);
+      for (const p of pics) {
+        if (!p.img) continue;
+        try { p.media = await addMedia(p.img, 'image/png'); } catch (e) { console.warn('Рисунок в клетке не вставлен', e); } finally { releaseCanvas(p.img); }
+      }
+    }
+    const sep = { kind: 'p', xml: '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>' };   // между таблицами
     for (const el of pg.flow.flow) {
       if (el.skip) continue;
+      // две таблицы подряд сливаются в одну: их разделяет пустой абзац высотой в пункт
+      if (el.kind === 'table' && out.length && out[out.length - 1].kind === 'table') out.push(sep);
       if (el.kind === 'table') { out.push({ kind: 'table', xml: tableXml(el, pg.flow.ptPerPx) }); continue; }
+      if (el.kind === 'cols') { out.push({ kind: 'table', xml: colsXml(el, pg.flow.ptPerPx) }); continue; }
       if (el.kind === 'img') {
         if (!el.img) continue;
         try {
           const { id, name } = await addMedia(el.img, 'image/png');
-          const k = Math.min(pg.flow.ptPerPx * 12700, DOCX_TEXT_W / 20 * 12700 / Math.max(1, el.img.width));
-          out.push({ kind: 'p', xml: `<w:p><w:pPr><w:spacing w:before="${el.before || 0}" w:after="0"/><w:ind w:left="${Math.max(0, el.left || 0)}"/></w:pPr>${drawing(id, name, Math.round(el.img.width * k), Math.round(el.img.height * k))}</w:p>` });
+          const k = Math.min(pg.flow.ptPerPx * 12700, DOCX_TEXT_W / 20 * 12700 / Math.max(1, el.img.width)) * ctx.fit;
+          out.push({ kind: 'p', xml: `<w:p><w:pPr><w:spacing w:before="${beforeOf(el)}" w:after="0"/><w:ind w:left="${Math.max(0, el.left || 0)}"/></w:pPr>${drawing(id, name, Math.round(el.img.width * k), Math.round(el.img.height * k))}</w:p>` });
         } catch (e) { console.warn('Рисунок не вставлен', e); } finally { releaseCanvas(el.img); }
         continue;
       }
-      out.push({ kind: 'p', xml: paraXml(el) });
+      out.push({ kind: 'p', xml: paraXml(Object.assign(scaled(el), { before: beforeOf(el) })) });
     }
     return out;
   };
@@ -2729,7 +3455,7 @@ async function createLayoutDocx(pages, opts = {}) {
   const norm = s => String(s || '').replace(/\d+/g, '#');
   const sections = [];
   for (const pg of pages) {
-    const key = pg.flow ? norm(pg.flow.header.map(p => p.text).join('|')) + '\n' + norm(pg.flow.footer.map(p => p.text).join('|')) + (pg.flow.landscape ? 'L' : 'P') : 'image';
+    const key = pg.flow ? norm(pg.flow.header.map(p => p.text).join('|')) + '\n' + norm(pg.flow.footer.map(p => p.text).join('|')) + (pg.flow.landscape ? 'L' : 'P') + (pg.flow.frame ? 'F' : '') : 'image';
     const last = sections[sections.length - 1];
     if (last && last.key === key) last.pages.push(pg); else sections.push({ key, pages: [pg] });
   }
@@ -2755,8 +3481,10 @@ async function createLayoutDocx(pages, opts = {}) {
     }
     return res;
   };
+  /* Отступ абзаца колонтитула не переносится: он оставлял номеру страницы меньше знакоместа, и «137» выходило
+     столбиком. Выравнивание и кегль остаются */
   const hdrXml = (tag, paras) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:${tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-    paras.map(p => p.runs ? runsXml(Object.assign({}, p, { before: 0, after: 0, line: 0 }), p.runs) : paraXml(Object.assign({}, p, { before: 0, after: 0, line: 0 }))).join('') + `</w:${tag}>`;
+    paras.map(p => p.runs ? runsXml(Object.assign({}, p, { before: 0, after: 0, line: 0, left: 0, first: 0 }), p.runs) : paraXml(Object.assign({}, p, { before: 0, after: 0, line: 0, left: 0, first: 0 }))).join('') + `</w:${tag}>`;
   let body = '', finalSect = '';
   for (let si = 0; si < sections.length; si++) {
     const sec = sections[si], first = sec.pages[0].flow, final = si === sections.length - 1;
@@ -2776,12 +3504,15 @@ async function createLayoutDocx(pages, opts = {}) {
       if (ftrId) { part('footer'); rels.push(`<Relationship Id="${ftrId}" Type="${REL}footer" Target="footer${si + 1}.xml"/>`); }
     }
     const land = first ? first.landscape : false;
+    const side = '<w:top w:val="single" w:sz="6" w:space="24" w:color="auto"/><w:left w:val="single" w:sz="6" w:space="24" w:color="auto"/><w:bottom w:val="single" w:sz="6" w:space="24" w:color="auto"/><w:right w:val="single" w:sz="6" w:space="24" w:color="auto"/>';
     const sect = `<w:sectPr>${hdrId ? `<w:headerReference w:type="default" r:id="${hdrId}"/>` : ''}${ftrId ? `<w:footerReference w:type="default" r:id="${ftrId}"/>` : ''}` +
-      `${pageNumStart != null ? `<w:pgNumType w:start="${pageNumStart}"/>` : ''}` +
-      `<w:pgSz w:w="${land ? 16838 : 11906}" w:h="${land ? 11906 : 16838}"${land ? ' w:orient="landscape"' : ''}/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>`;
+      `<w:pgSz w:w="${land ? 16838 : 11906}" w:h="${land ? 11906 : 16838}"${land ? ' w:orient="landscape"' : ''}/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/>` +
+      `${first && first.frame ? `<w:pgBorders w:offsetFrom="text">${side}</w:pgBorders>` : ''}` +
+      `${pageNumStart != null ? `<w:pgNumType w:start="${pageNumStart}"/>` : ''}</w:sectPr>`;
     if (final) finalSect = sect;                            // свойства последнего раздела — в конце документа
     for (let pi = 0; pi < sec.pages.length; pi++) {
       const pg = sec.pages[pi], lastPage = pi === sec.pages.length - 1;
+      if (pg.flow) fitPage(pg);                          // до сборки: рисунки клеток ещё на месте
       const out = await pageXml(pg);
       if (!out.length) continue;
       const last = out[out.length - 1];
@@ -2801,7 +3532,7 @@ async function createLayoutDocx(pages, opts = {}) {
   zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${overrides.join('')}</Types>`);
   zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}officeDocument" Target="word/document.xml"/></Relationships>`);
   zip.folder('word').file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}</w:body></w:document>`);
-  zip.folder('word').file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80"/></w:pPr></w:pPrDefault></w:docDefaults>` +
+  zip.folder('word').file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80"/></w:pPr></w:pPrDefault></w:docDefaults>` +
     `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
     `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>` +
     `<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style>` +
@@ -2825,6 +3556,9 @@ const FONT_SOURCES = [
 ];
 let unicodeFontPromise = null;
 const DEFAULT_MEASURE_FAMILY = 'Arial, Helvetica, sans-serif';
+/* макет распознанной страницы набирается этим шрифтом (документы набраны им же: он уже Arial, и в узких клетках
+   ведомости текст не переносится) — им же измеряются переносы строк */
+const LAYOUT_FAMILY = '"Times New Roman", "Liberation Serif", "Nimbus Roman", serif';
 let measureFamily = DEFAULT_MEASURE_FAMILY;
 
 function getUnicodeFont() {
@@ -3180,35 +3914,35 @@ async function createPdfWithTextLayerJsPdf(source, ocrResult, baseName) {
 /* ============================================================
    Рендер текста/таблиц в PDF
    ============================================================ */
-function measureText(text, size, bold) {
+function measureText(text, size, bold, family) {
   const c = measureText._c || (measureText._c = document.createElement('canvas'));
   const ctx = c.getContext('2d');
   // с кастомным шрифтом жирный рисуется имитацией (двойной проход), ширина почти не меняется
-  const useBold = bold && measureFamily === DEFAULT_MEASURE_FAMILY;
-  ctx.font = `${useBold ? 'bold ' : ''}${size}px ${measureFamily}`;
+  const useBold = bold && (family || measureFamily === DEFAULT_MEASURE_FAMILY);
+  ctx.font = `${useBold ? 'bold ' : ''}${size}px ${family || measureFamily}`;
   return ctx.measureText(String(text)).width;
 }
 
-function wrapText(text, size, maxWidth, bold) {
+function wrapText(text, size, maxWidth, bold, family) {
   const words = String(text).split(/\s+/).filter(Boolean);
   if (!words.length) return [''];
   const lines = [];
   let line = '';
   for (const word of words) {
     const test = line ? line + ' ' + word : word;
-    if (measureText(test, size, bold) <= maxWidth) { line = test; continue; }
+    if (measureText(test, size, bold, family) <= maxWidth) { line = test; continue; }
     if (line) { lines.push(line); line = ''; }
-    if (measureText(word, size, bold) <= maxWidth) { line = word; continue; }
+    if (measureText(word, size, bold, family) <= maxWidth) { line = word; continue; }
     // Слово шире строки: режем бинарным поиском по длине префикса. Посимвольное
     // накопление давало O(n²) вызовов measureText и вешало вкладку на длинных
     // токенах без пробелов (base64, URL).
     let rest = word;
     while (rest) {
-      if (measureText(rest, size, bold) <= maxWidth) { line = rest; break; }
+      if (measureText(rest, size, bold, family) <= maxWidth) { line = rest; break; }
       let lo = 1, hi = rest.length;                    // наибольший влезающий префикс
       while (lo < hi) {
         const mid = (lo + hi + 1) >> 1;
-        if (measureText(rest.slice(0, mid), size, bold) <= maxWidth) lo = mid; else hi = mid - 1;
+        if (measureText(rest.slice(0, mid), size, bold, family) <= maxWidth) lo = mid; else hi = mid - 1;
       }
       const take = Math.max(1, lo);
       lines.push(rest.slice(0, take));

@@ -345,9 +345,10 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         got = r['name'] if r else None
         check(label, got == exp, f'получено {got!r}, ожидалось {exp!r}')
 
-    section('11a. Имя по распознанному тексту: верим только подтверждённому заголовку')
+    section('11a. Имя по распознанному тексту: названию верим только подтверждённому, иначе — тип документа')
     OCR = [
-        ("тексту нельзя верить — имя по шаблону", "ПРОТОКОЛ осмотра места происшествия\nОсмотр произведён 21.01.2026.", {'ocr': True, 'reliable': False}, None),
+        ("тексту нельзя верить — имя только по надёжному типу документа", "ПРОТОКОЛ осмотра места происшествия\nОсмотр произведён 21.01.2026.", {'ocr': True, 'reliable': False}, "Протокол"),
+        ("тексту нельзя верить, ни одного знакомого слова — имя по шаблону", "Уканиц релепомотно\nВареник озаних кодена.", {'ocr': True, 'reliable': False}, None),
         ("подпись поля бланка — не название", "(подпись понятого) (подпись понятого)\nБланк 1.8.", {'ocr': True, 'reliable': True}, None),
         ("непарная скобка в начале — названия не остаётся", "(подпись специалиста (эксперта)\nОсмотр производился в условиях пасмурной погоды.", {'ocr': True, 'reliable': True}, None),
         ("обрывок предложения в скобках — не название", "(помещение раздевалки), расположенной в западной части помещения № 25 (ООО «Наш Двор»).", {'ocr': True, 'reliable': True}, None),
@@ -513,7 +514,8 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             else:
                 skip('проверка текстового слоя PDF', 'pdftotext не установлен')
 
-            # Картинка → DOCX: страница-картинка всегда, распознанный текст — только если ему можно верить
+            # Картинка → DOCX: воссозданный макет (текст на своих местах, без исходной картинки страницы);
+            # странице с почерком, которому нельзя верить, отвечают вырезки из страницы — псевдослов в тексте нет
             p4.reload(wait_until='load'); p4.wait_for_timeout(1200)
             p4.click('.mode-option:has(.mode-title:text-is("Картинка → DOCX"))')
             p4.set_input_files('#fileInput', [{'name': 'IMG_0002.png', 'mimeType': 'image/png', 'buffer': make_png(302, 200)},
@@ -524,13 +526,12 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
                 const z = await JSZip.loadAsync(await f.blob.arrayBuffer());
                 const xml = await z.file('word/document.xml').async('string');
                 return { name: f.name, media: Object.values(z.files).filter(x => !x.dir && x.name.startsWith('word/media/')).length,
-                         text: (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) || []).map(s => s.replace(/<[^>]+>/g, '')).join('|'),
-                         textAfterImage: xml.indexOf('<w:pageBreakBefore/>') > xml.indexOf('<w:drawing>') && xml.indexOf('<w:drawing>') >= 0 };
+                         text: (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) || []).map(s => s.replace(/<[^>]+>/g, '')).join('|') };
             }))""")
             by = {d['name']: d for d in dx}
             good = by.get('Протокол осмотра места происшествия.docx')
-            check('Картинка → DOCX: страница-картинка и текст в одном документе',
-                  bool(good) and good['media'] == 1 and 'ПРОТОКОЛ ОСМОТРА' in good['text'] and 'Суммы прописью' in good['text'] and good['textAfterImage'], str(good))
+            check('Картинка → DOCX: макет страницы — распознанный текст документом, без исходной картинки',
+                  bool(good) and 'ПРОТОКОЛ ОСМОТРА' in good['text'] and 'Суммы прописью' in good['text'] and good['media'] == 0, str(good))
             pseudo = next((d for n, d in by.items() if '_DOCX_' in n), None)
             check('страница с почерком: сохранена картинкой, без псевдослов, имя по шаблону',
                   bool(pseudo) and pseudo['media'] == 1 and pseudo['text'] == '', str(pseudo))

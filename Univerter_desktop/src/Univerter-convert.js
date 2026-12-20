@@ -293,7 +293,8 @@ async function convertFile(file, targetExt, index) {
   // DOCX ↔ PDF: сначала локальный движок (максимум оформления), при сбое — браузерный режим
   const helperTo = (ext === 'docx' && targetExt === 'pdf') ? 'pdf' : (ext === 'pdf' && targetExt === 'docx') ? 'docx' : null;
   const useHelperEl = document.getElementById('useHelper');
-  if (helperTo && useHelperEl && useHelperEl.checked && helperCan(helperTo)) {
+  // PDF → DOCX со страницами-сканами движок не читает (страница выходит картинкой): их ведёт браузерный путь
+  if (helperTo && useHelperEl && useHelperEl.checked && helperCan(helperTo) && !(helperTo === 'docx' && await pdfNeedsOcr(file))) {
     try {
       return await convertViaHelper(file, helperTo, index, baseName);
     } catch (e) {
@@ -443,16 +444,18 @@ async function convertPdf(file, targetExt, index, baseName) {
     const images = [];
     const textPageNums = [];
     let ocrPages = 0;
+    const pageSpecs = [];                            // DOCX: макет и растр каждой страницы — для сборки по макету
 
     for (let p = 1; p <= info.pages; p++) {
       throwIfStopped();
       updateFileProgress(index, ((p - 1) / info.pages) * 100, `Стр. ${p}/${info.pages}`);
 
       // Решение «текст или OCR» принимается для каждой страницы отдельно
-      let pageText = '';
+      let pageText = '', scan = null;
       try {
         const page = await pdf.getPage(p);
         pageText = await extractPageText(page);
+        if (!(pageText.replace(/\s/g, '').length >= CONFIG.minPageTextChars && isTextReadable(pageText))) scan = await scanPageBitmap(page);   // без текстового слоя: растр картинки страницы как есть
         page.cleanup();
       } catch (e) { console.warn(`Текст стр. ${p} не извлечён:`, e); }
 
@@ -460,12 +463,14 @@ async function convertPdf(file, targetExt, index, baseName) {
         text += `## Страница ${p}\n\n${pageText}\n\n`;
         textPageNums.push(p);
         if (p <= 3) file._docText = ((file._docText || '') + '\n' + pageText).slice(0, DOC_TEXT_MAX);
+        if (targetExt === 'docx') pageSpecs.push(await textPageSpec(pdf, p, index, info.pages));   // в DOCX страница — макетом, а не картинкой
         continue;
       }
 
       ocrPages++;
       updateFileStatus(index, 'ocr-processing', `🔍 OCR стр. ${p}/${info.pages}`);
-      const pageResult = await processPdfPageRobust(pdf, p, index, info.pages);
+      const pageResult = await processPdfPageRobust(pdf, p, index, info.pages, scan);
+      scan = null;
       if (pageResult.quality && pageResult.quality.useful) usefulOcrPages++;
       if (pageResult.quality && pageResult.quality.reliable) reliableOcr = true;
       if (p <= 3 && pageResult.headings) file._docHeadings.push(...pageResult.headings);
@@ -478,6 +483,9 @@ async function convertPdf(file, targetExt, index, baseName) {
         try {
           const blob = await canvasToBlob(pageResult.canvas, 'image/jpeg', CONFIG.jpegQuality);
           images.push({ pageNum: p, blob, width: pageResult.canvas.width, height: pageResult.canvas.height });
+          const pq = pageResult.quality || {};
+          pageSpecs.push({ layout: pageResult.layout, blob, width: pageResult.canvas.width, height: pageResult.canvas.height,
+                           linesAsPics: !pq.useful && pq.detectedLines < CONFIG.ocrPageMinLines });   // тексту не верим: строки вырезаются из страницы
         } catch (e) { console.warn(`Не удалось сохранить изображение стр. ${p}`, e); }
       }
       releaseCanvas(pageResult.canvas);
@@ -495,6 +503,16 @@ async function convertPdf(file, targetExt, index, baseName) {
       if (info.pages === 1) md = md.replace(/^## Страница 1\n\n/, '');
       md = cleanupMarkdown(`# ${baseName}\n\n${md}`);
       return { name: baseName + '.md', blob: new Blob([md], { type: 'text/markdown;charset=utf-8' }) };
+    }
+
+    if (targetExt === 'docx' && pageSpecs.length === info.pages) {
+      // по макету: текст, таблицы и рисунки каждой страницы на своих местах, без исходных картинок;
+      // страница, с которой не снято ничего, остаётся картинкой. Не удалось — страницы картинками
+      try { return { name: baseName + '.docx', blob: await createLayoutDocx(await layoutPages(pageSpecs)) }; }
+      catch (e) {
+        if (stopRequested || (e && e.ocrUnavailable)) throw e;
+        console.warn('Сборка макета не удалась, страницы — картинками:', e);
+      }
     }
 
     const textRatio = (info.pages - ocrPages) / info.pages;
@@ -571,8 +589,32 @@ async function convertImage(file, targetExt, index, baseName) {
       return { name: baseName + '.md', blob: new Blob([md], { type: 'text/markdown;charset=utf-8' }) };
     }
 
-    // DOCX: сначала страница-картинка (документ всегда показывает оригинал), затем — распознанный
-    // текст, но только если языковая проверка ему доверяет: почерк распознаватель превращает в псевдослова
+    // DOCX: воссозданный макет — текст, таблицы и рисунки (печати, подписи, схемы, шапка бланка) на своих
+    // местах, без исходной картинки страницы. Строке, которой не место в тексте, отвечает вырезка из страницы,
+    // так что ничего не теряется. Страница, с которой не снято ничего, выходит картинкой; если сборка макета
+    // не удалась — картинка и распознанный текст
+    try {
+      const flow = buildPageFlow(ocr.layout, { linesAsPics: !(q.useful || isDocPage) });
+      if (flow) {
+        // заголовки макета (крупный, полужирный, по центру текст) — кандидаты для имени файла по содержимому:
+        // даже когда текст в целом распознан ненадёжно, такой заголовок читается без догадок. Сверху листа —
+        // раньше: внизу заголовков не бывает, там подпись («Начальник …»), а не название документа
+        const H = flow.height || 1;
+        const heading = el => el.kind === 'p' && el.items && el.items.length && el.text
+          && ((el.role === 'h' || el.role === 'title') || (el.role === 'body' && el.items.length === 1 && el.align === 'center' && el.text.length <= 60 && el.top < 0.45 * H && isTitleLike(el.text)));
+        const upper = flow.flow.filter(el => heading(el) && el.top < 0.6 * H), lower = flow.flow.filter(el => heading(el) && el.top >= 0.6 * H);
+        file._docHeadings = [...new Set((file._docHeadings || []).concat(upper.map(el => el.text), lower.map(el => el.text)))];
+        // страница-ведомость: доля листа под таблицей и её текст — для имени по содержимому без заголовка
+        const tables = flow.flow.filter(el => el.kind === 'table');
+        const tableH = tables.reduce((a, el) => a + Math.max(0, el.bottom - el.top), 0);
+        file._docMeta = Object.assign(file._docMeta || {}, { tableShare: tableH / H,
+          tableText: tables.map(el => el.table.rows.map(r => r.cells.map(c => c.text || '').join(' ')).join('\n')).join('\n') });
+        return { name: baseName + '.docx', blob: await createLayoutDocx([{ flow, canvas: ocr.canvas }]) };
+      }
+    } catch (e) {
+      if (stopRequested || (e && e.ocrUnavailable)) throw e;
+      console.warn('Сборка макета не удалась, страница — картинкой:', e);
+    }
     const embed = canvasForEmbed(ocr.canvas, 2500);
     try {
       const blob = await canvasToBlob(embed, 'image/jpeg', CONFIG.jpegQuality);
