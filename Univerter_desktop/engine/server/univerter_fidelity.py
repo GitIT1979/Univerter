@@ -240,6 +240,241 @@ def pdf_to_docx(src, out_dir, log=print, fast=False):
     return dst
 
 
+# ---------------------------------------------------------------- выбор лучшего варианта PDF -> DOCX
+# Движок (pdf2docx) и браузерный макет дают два DOCX одного файла. Побеждает тот, что прошёл обязательные
+# проверки «содержание на месте», — сравнением с самим PDF. Вариант, проваливший хоть одну, проигрывает;
+# провалили оба — сохраняются оба с перечнем недостатков.
+PICK_MIN_TOKENS = 20           # слов текстового слоя меньше — проверять текст не по чему
+PICK_TEXT_COVERAGE = 0.98      # доля слов PDF, которые должны найтись в DOCX (повторяющийся колонтитул — один раз)
+PICK_TABLE_CELLS = 0.95        # доля непустых клеток расчерченных таблиц PDF, лежащих каждая в одной клетке DOCX
+PICK_WORD_ORDER = 0.60         # доля соседних слов строки PDF, оставшихся соседями в DOCX (ниже — строки перепутаны)
+PICK_MIN_PAIRS = 20            # пар соседних слов меньше — порядок не проверяется
+PICK_MIN_IMAGE = 0.005         # рисунки меньше этой доли страницы не проверяются
+PICK_IMAGE_SCALE = 0.5         # рисунок в DOCX может быть меньше оригинала (колонка уже фото), но не более чем вдвое
+PICK_IMAGE_SHAPE = 1.12        # во столько раз может отличаться соотношение сторон: срезанное до полосы фото — другое
+PICK_PARAGRAPH_BREAKS = 0.10   # допустимая доля абзацев, оборванных на середине предложения («строка = абзац»)
+PICK_TABLE_SECONDS = 8.0       # времени на поиск расчерченных таблиц: в толстом файле они остаются непроверенными
+PICK_DEFAULT = 0               # оба варианта прошли проверку: побеждает первый (движок сохраняет оформление)
+
+_PICK_TOKEN = re.compile(r'\w+(?:-\w+)*')
+_PICK_W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+_PICK_MARK = re.compile(r'^\s*(?:\(?\d{1,3}[).]|[-–—•])\s*')   # маркер списка: следующая строка — не продолжение абзаца
+
+
+def _pick_tokens(text):
+    """Слова текста: строчными, «ё» → «е», мягкий перенос — как дефис."""
+    return _PICK_TOKEN.findall(str(text or '').lower().replace('ё', 'е').replace('\xad', '-'))
+
+
+def pdf_facts(data):
+    """Что должно остаться в документе: слова текстового слоя (повторяющийся колонтитул — один раз), пары соседних
+    слов (по ним узнаётся склейка), клетки расчерченных таблиц, размеры рисунков (в долях страницы; скан всей
+    страницей — страница, а не рисунок), страницы-сканы. Рамки даны на показанной странице (с её поворотом);
+    side — номера рисунков со страниц, набранных вертикально к показанному листу (лист читают повёрнутым)."""
+    import time
+    from collections import Counter
+    import fitz  # PyMuPDF ставится вместе с pdf2docx
+    counts, cells, images, pairs, side = Counter(), [], [], set(), set()
+    page_area, scans, started = 0.0, 0, time.time()
+    running = {}
+    with fitz.open(stream=data, filetype='pdf') as doc:
+        for pno, page in enumerate(doc):
+            pw, ph = page.rect.width, page.rect.height          # страница как её показывают (с её поворотом)
+            shown = fitz.Rect(0, 0, pw, ph)
+            page_area = pw * ph
+            words = page.get_text('words')
+            if sum(len(w[4].strip()) for w in words) < 30:
+                scans += 1
+            blocks = {}
+            for w in words:
+                ts = _pick_tokens(w[4])
+                counts.update(ts)
+                blocks.setdefault((pno, w[5], w[6]), []).extend(ts)     # строка текстового слоя
+            for ts in blocks.values():                      # соседние слова одной строки: по ним узнаются
+                pairs.update(zip(ts, ts[1:]))                # и склейка, и перепутанный порядок строк
+            if time.time() - started < PICK_TABLE_SECONDS:
+                try:
+                    for t in page.find_tables().tables:
+                        cells.extend(ts for ts in (_pick_tokens(c) for r in t.extract() for c in r if c) if ts)
+                except Exception:
+                    pass
+            ways = Counter()                                 # как лёг текст на показанном листе: строками или стоймя
+            for block in page.get_text('dict')['blocks']:
+                for line in block.get('lines', []):
+                    text = ''.join(span['text'] for span in line['spans']).strip()
+                    if text:
+                        # направление строки дано до поворота страницы: повернутый на 90° лист меняет его на поперечное
+                        ways['v' if (abs(line['dir'][1]) > abs(line['dir'][0])) != (page.rotation in (90, 270)) else 'h'] += len(text)
+                        r = fitz.Rect(line['bbox']) * page.rotation_matrix
+                        top, bottom = min(r.y0, r.y1), max(r.y0, r.y1)
+                        if top < 0.15 * ph or bottom > 0.85 * ph:
+                            key = ' '.join(_pick_tokens(text))
+                            if key:
+                                running.setdefault(key, [set(), _pick_tokens(text)])[0].add(pno)
+            first = len(images)
+            for info in page.get_image_info():               # рамки картинок даны до поворота страницы
+                r = fitz.Rect(info['bbox']) * page.rotation_matrix
+                box = fitz.Rect(min(r.x0, r.x1), min(r.y0, r.y1), max(r.x0, r.x1), max(r.y0, r.y1)) & shown
+                if PICK_MIN_IMAGE * page_area <= box.width * box.height < 0.5 * page_area:
+                    images.append((box.width, box.height, pw, ph))    # рисунок и его страница, в пунктах
+            if ways['v'] > ways['h']:
+                side.update(range(first, len(images)))
+    for pages, ts in running.values():                  # колонтитул напечатан на каждой странице, в DOCX записан один раз
+        if len(pages) > 1:
+            counts.subtract(ts * (len(pages) - 1))
+    return {'tokens': +counts, 'pairs': pairs, 'adjacent': {a + b for a, b in pairs}, 'cells': cells, 'images': images,
+            'scans': scans, 'side': side}
+
+
+def _docx_facts(data):
+    """Абзацы DOCX (вне таблиц; текст в рамках — тоже абзацы), клетки таблиц, колонтитулы, размеры рисунков
+    и страницы (в пунктах)."""
+    import io
+    import xml.etree.ElementTree as ET
+    paras, cells, running = [], [], []
+    z = zipfile.ZipFile(io.BytesIO(data))
+
+    def text_of(p):
+        out = ''
+        for el in p:
+            tag = el.tag.rsplit('}', 1)[-1]
+            if tag == 'r':
+                out += ''.join(t.text or '' for t in el.findall(_PICK_W + 't'))
+            elif tag in ('hyperlink', 'ins', 'smartTag', 'sdt', 'sdtContent'):
+                out += text_of(el)
+        return out
+
+    def walk(node, in_cell):
+        for el in node:
+            tag = el.tag.rsplit('}', 1)[-1]
+            if tag == 'tbl':
+                for tr in el.findall(_PICK_W + 'tr'):
+                    for tc in tr.findall(_PICK_W + 'tc'):
+                        cells.append(_pick_tokens(' '.join(text_of(p) for p in tc.findall(_PICK_W + 'p'))))
+                        walk(tc, True)
+            elif tag == 'p':
+                if in_cell:
+                    continue
+                t = text_of(el).strip()
+                if t:
+                    paras.append(t)
+                for box in el.iter(_PICK_W + 'txbxContent'):    # текст в рамке внутри абзаца — свои абзацы
+                    walk(box, False)
+            elif tag == 'AlternateContent':
+                for choice in el:                               # запасная VML-запись той же рамки не считается дважды
+                    if choice.tag.rsplit('}', 1)[-1] == 'Choice':
+                        walk(choice, in_cell)
+            elif tag in ('sdt', 'sdtContent', 'txbxContent'):
+                walk(el, in_cell)
+
+    walk(ET.fromstring(z.read('word/document.xml')).find(_PICK_W + 'body'), False)
+    for name in z.namelist():
+        if re.fullmatch(r'word/(header|footer)\d*\.xml', name):
+            running.extend(text_of(p) for p in ET.fromstring(z.read(name)).iter(_PICK_W + 'p'))
+    xml = z.read('word/document.xml').decode('utf-8', 'replace')
+    pics = [(int(a) / 12700.0, int(b) / 12700.0) for a, b in re.findall(r'<wp:extent cx="(\d+)" cy="(\d+)"', xml)]
+    size = re.search(r'<w:pgSz[^>]*\bw:w="(\d+)"[^>]*\bw:h="(\d+)"', xml) or re.search(r'<w:pgSz[^>]*\bw:h="(\d+)"[^>]*\bw:w="(\d+)"', xml)
+    page_w, page_h = (int(size.group(1)) / 20.0, int(size.group(2)) / 20.0) if size else (595.3, 841.9)   # без pgSz — A4
+    return paras, cells, running, pics, page_w, page_h
+
+
+def _splitable(tok, vocab):
+    """Слово выхода, которого нет в PDF, составлено из двух его слов вплотную («поступилиматериалы»)."""
+    return any(tok[:i] in vocab and tok[i:] in vocab and len(tok[:i]) >= 3 and len(tok[i:]) >= 3 for i in range(3, len(tok) - 2))
+
+
+def check_docx(data, facts, reads_scans=True):
+    """Обязательные проверки «содержание на месте»: перечень неудач (пустой — вариант годится).
+    Вариант, который не читает сканы (reads_scans=False), оставил страницы без текстового слоя картинками."""
+    from collections import Counter
+    from math import log
+    paras, cells, running, pics, page_w, page_h = _docx_facts(data)
+    out = Counter()
+    for t in paras + running:
+        out.update(_pick_tokens(t))
+    for c in cells:
+        out.update(c)
+    failed = []
+    src = facts['tokens']
+    total = sum(src.values())
+    if total >= PICK_MIN_TOKENS:
+        vocab = set(src)
+        found = sum(min(n, out.get(k, 0)) for k, n in src.items())
+        if found < PICK_TEXT_COVERAGE * total:
+            failed.append(f'потеряно {round(100 * (total - found) / total)} % слов')
+        glued = sum(1 for tok in out if tok not in vocab and len(tok) >= 5 and (tok in facts['adjacent'] or _splitable(tok, vocab)))
+        lost = sum(1 for tok in out if tok not in vocab and '-' not in tok and len(tok) >= 4
+                   and any(tok == s.replace('-', '') for s in vocab if '-' in s))
+        if glued:
+            failed.append(f'склеены слова: {glued}')
+        if lost:
+            failed.append(f'слов без дефиса: {lost}')
+    # порядок слов: соседние слова одной строки PDF должны остаться соседями (в абзаце или в клетке);
+    # повёрнутая страница, перепутанные колонки дают все слова, но не по порядку
+    ref = facts['pairs']
+    if len(ref) >= PICK_MIN_PAIRS:
+        near = set()
+        for t in paras + running:
+            ts = _pick_tokens(t)
+            near.update(zip(ts, ts[1:]))
+        for c in cells:
+            near.update(zip(c, c[1:]))
+        share = len(ref & near) / len(ref)
+        if share < PICK_WORD_ORDER:
+            failed.append(f'перепутан порядок слов: {int(100 * share)} % соседних слов на месте')
+    if len(facts['cells']) >= 3:
+        ref = facts['cells']
+        placed = sum(1 for c in ref if any(c == o or (len(o) > len(c) and all(t in o for t in c)) for o in cells if o))
+        if placed < PICK_TABLE_CELLS * len(ref):
+            failed.append(f'клетки таблицы не на месте: {len(ref) - placed} из {len(ref)}')
+    # каждый рисунок PDF — своей картинкой в DOCX: то же соотношение сторон (срезанное до полосы фото — другое)
+    # и не меньше половины исходного размера относительно страницы (в узкой колонке картинка уменьшается).
+    # Страница документа бывает другой ориентации (повёрнутый лист): масштаб задаёт та сторона, где он меньше.
+    # Страница, набранная стоймя к показанному листу, читается повёрнутой — рисунок в документе стоит либо так,
+    # либо как на листе
+    free = list(pics)
+    missing = 0
+    for n, (iw, ih, pw, ph) in enumerate(facts['images']):
+        ways = [(iw, ih, pw, ph)] + ([(ih, iw, ph, pw)] if n in facts.get('side', ()) else [])
+
+        def placed(w, h):
+            for a, b, c, d in ways:                         # рисунок и его страница — в одной из ориентаций
+                least = PICK_IMAGE_SCALE * min(page_w / c, page_h / d)
+                if w and h and abs(log((w / h) / (a / b))) <= log(PICK_IMAGE_SHAPE) and w / a >= least and h / b >= least:
+                    return True
+            return False
+        k = next((i for i, (w, h) in enumerate(free) if placed(w, h)), None)
+        if k is None:
+            missing += 1
+        else:
+            free.pop(k)
+    if missing:
+        failed.append(f'рисунки не на месте: {missing} из {len(facts["images"])}')
+    if facts['scans'] and not reads_scans:
+        failed.append(f'страницы-сканы остались картинками: {facts["scans"]}')
+
+    def continues(a, b):                               # абзац оборван, а следующий его продолжает
+        a, b = a.rstrip(), b.lstrip()
+        return not _PICK_MARK.match(b) and (
+            bool(re.search(r'[а-яёa-z]$', a) and re.match(r'[«"„(]?[а-яёa-z]', b))
+            or bool(re.search(r'[—,;]$', a) and re.match(r'[«"„(]?\w', b)))
+    breaks = sum(1 for a, b in zip(paras, paras[1:]) if continues(a, b))
+    if len(paras) >= 8 and breaks >= 2 and breaks > PICK_PARAGRAPH_BREAKS * len(paras):
+        failed.append(f'абзацы разбиты по строкам: {breaks}')
+    return failed
+
+
+def pick_docx(pdf_data, variants):
+    """Какой из вариантов DOCX сохраняет содержание PDF. variants: [{'label', 'data', 'readsScans'}].
+    Возвращает {'ok': True, 'winner': номер варианта | -1 (не прошёл ни один), 'variants': [{'label', 'failed': [...]}]}."""
+    facts = pdf_facts(pdf_data)
+    reports = [{'label': str(v.get('label') or 'вариант'),
+                'failed': check_docx(v['data'], facts, bool(v.get('readsScans', True)))} for v in variants]
+    good = [i for i, r in enumerate(reports) if not r['failed']]
+    winner = good[0] if len(good) == 1 else (PICK_DEFAULT if PICK_DEFAULT in good else good[0] if good else -1)
+    return {'ok': True, 'winner': winner, 'scans': facts['scans'], 'variants': reports}
+
+
 # ---------------------------------------------------------------- CLI
 def collect(paths):
     files = []

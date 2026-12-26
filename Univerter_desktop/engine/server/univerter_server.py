@@ -606,9 +606,10 @@ def _underline(seg, line_boxes, text_h):
     return False
 
 
-def _ruled_tables(gray, line_boxes, text_h):
+def _ruled_tables(gray, line_boxes, text_h, inside=()):
     """Расчерченные таблицы страницы: [{'bbox', 'cols' (доли ширины), 'boxed' (есть боковые рамки),
-    'rows' ([{'h', 'thick', 'cells': [{'c', 'span', 'lines'}]}])}], {строка: номер таблицы}."""
+    'rows' ([{'h', 'thick', 'cells': [{'c', 'span', 'lines'}]}])}], {строка: номер таблицы}.
+    inside — рамки картинок страницы: таблица, лежащая в такой рамке, — линии на фото, а не таблица."""
     import cv2
     import numpy as np
     H, W = gray.shape
@@ -821,6 +822,8 @@ def _ruled_tables(gray, line_boxes, text_h):
             continue                               # линейка-другая без текста: подчёркивание, линия бланка
         if cols < 2 and len(rows) < 3 and not filled:
             continue
+        if inside and any(max(0.0, min(X1, im[2]) - max(X0, im[0])) * max(0.0, min(Y1, im[3]) - max(Y0, im[1])) >= 0.6 * (X1 - X0) * (Y1 - Y0) for im in inside):
+            continue                               # «таблица» внутри картинки — линии на фото (окна, полосы): это рисунок
         out_rows = []
         for ri, (b_top, b_bot, found) in enumerate(grid_at):
             cells, by_c = [], {}
@@ -1333,11 +1336,43 @@ def _page_graphics(gray, lines, rules, text_h, color=None, tables=(), protect=()
 LIST_MARK = re.compile(r'^\s*(?:[\u2022\-\u2013\u25aa\u25e6*\u00b7\u2192]|\(?\d{1,3}[.)]|\(?[a-z\u0430-\u044f\u0451][)])\s')
 
 
+WIDE_GAP = 3.0             # кегля: просвет между кусками строки, который ещё может быть растянутым пробелом выключки
+
+
+def _bridged(spans, ys, right, x0, yb, em):
+    """Просвет (right, x0) на базовой линии yb — растянутый пробел, а не межа колонок: над ним и под ним есть
+    текст, написанный через его середину. Колонку с двух сторон ограничивает свободная от текста полоса, выключка
+    же растягивает пробелы внутри сплошного абзаца. Соседняя строка занята по середине, если через неё проходит
+    слово либо обычный (не шире кегля) пробел между её словами. spans — [базовая, x0, x1, кегль] по базовой."""
+    import bisect
+    c = (right + x0) / 2.0
+    groups = []                                        # [базовая, фрагменты соседней строки]
+    for s in spans[bisect.bisect_left(ys, yb - 2.5 * em):bisect.bisect_right(ys, yb + 2.5 * em)]:
+        if groups and abs(s[0] - groups[-1][0]) <= 0.4 * em:
+            groups[-1][1].append(s)
+        else:
+            groups.append([s[0], [s]])
+    up = down = False
+    for fy, row in groups:
+        if abs(fy - yb) < 0.45 * em:                   # сама эта строка — не соседняя
+            continue
+        if any(fx0 <= c <= fx1 for _, fx0, fx1, _ in row) or \
+                any(b[1] - a[2] <= 1.2 * max(a[3], b[3]) and a[2] <= c <= b[1] for a, b in zip(row, row[1:])):
+            if fy < yb:
+                up = True
+            else:
+                down = True
+            if up and down:
+                return True
+    return False
+
+
 def _assemble_frags(frags):
     """Фрагменты текстового слоя PDF (куски одного начертания) → строки: общая базовая линия,
-    просвет не шире 1.2 кегля. Фрагмент: [x0, x1, базовая, кегль, флаги, текст] в пикселях растра.
+    просвет не шире 1.2 кегля (шире — только если это растянутый пробел: над просветом и под ним текст).
+    Фрагмент: [x0, x1, базовая, кегль, флаги, текст] в пикселях растра.
     Возвращает [{'box', 'em', 'flags', 'fr'}], fr — номера фрагментов слева направо."""
-    lines = []
+    lines, spans, ys = [], None, None
     for k in sorted(range(len(frags)), key=lambda i: (frags[i][2], frags[i][0])):
         x0, x1, yb, em = [float(v) for v in frags[k][:4]]
         fl = int(frags[k][4]) if len(frags[k]) > 4 else 0
@@ -1345,9 +1380,17 @@ def _assemble_frags(frags):
         hit = None
         for L in reversed(lines[-80:]):
             if abs(L['yb'] - yb) <= 0.4 * max(em, L['em']):
-                if -0.3 * em <= x0 - L['box'][2] <= 1.2 * em:
+                gap = x0 - L['box'][2]
+                if -0.3 * em <= gap <= 1.2 * em:
                     hit = L
                     break
+                if 1.2 * em < gap <= WIDE_GAP * em:             # выключка растянула пробелы шире кегля
+                    if spans is None:
+                        spans = sorted((float(f[2]), float(f[0]), float(f[1]), max(float(f[3]), 1.0)) for f in frags)
+                        ys = [s[0] for s in spans]
+                    if _bridged(spans, ys, L['box'][2], x0, yb, max(em, L['em'])):
+                        hit = L
+                        break
             elif em <= 0.8 * L['em'] and abs(L['yb'] - yb) <= 0.6 * em and -0.15 * em <= x0 - L['box'][2] <= 0.3 * em:
                 hit = L                                   # надстрочный или подстрочный знак вплотную к строке
                 break
@@ -1527,25 +1570,148 @@ def _reading_blocks(lines, tables, marks, em):
     return blocks
 
 
-def _text_layout(frags, gray, color=None):
-    """Макет страницы текстового PDF: строки из фрагментов слоя, расчерченные таблицы и рисунки
-    по растру, абзацы в порядке чтения."""
+def _restore_hyphens(lines, words):
+    """Слова текстового слоя с мягким дефисом (U+00AD): на странице это напечатанный дефис — «мастер-эксперт»
+    внутри строки либо «кото-» в конце строки, а продолжение («рый») на следующей, — а pdf.js этот знак
+    выбрасывает, и слово выходит слитым («мастерэксперт») или разбитым на два («кото рый»). Дефис
+    возвращается на место: в слове внутри строки; на конце строки, которой не хватило знака."""
+    def hyphenate(s, lens):
+        """Вставить дефисы в слово после каждых lens букв: «СанктПетербурге» → «Санкт-Петербурге»,
+        «00000» → «000-00-00». Буквы слова не переписываются — заглавные остаются на месте."""
+        out, pos = '', 0
+        for n in lens:
+            out += s[pos:pos + n] + '-'
+            pos += n
+        return out + s[pos:]
+
+    for raw in words:
+        w = str(raw or '')
+        if '\xad' not in w:
+            continue
+        head, rest = w.lower().split('\xad', 1)
+        parts = [re.sub(r'^\W+', '', head)] + re.sub(r'\W+$', '', rest).split('\xad')
+        if not parts[0] or not parts[-1]:
+            continue
+        bare = ''.join(parts)                         # как его дал pdf.js — без дефисов
+        if any(bare in L['text'].lower() for L in lines):
+            edge = re.compile(r'(?<!\w)' + re.escape(bare) + r'(?!\w)', re.IGNORECASE)
+            lens = [len(p) for p in parts[:-1]]
+            for L in lines:
+                L['text'] = edge.sub(lambda m: hyphenate(m.group(0), lens), L['text'])
+            continue
+        # разрыв строки: слово кончается на одной строке, продолжение начинается на следующей
+        end = re.compile(r'(?<!\w)' + re.escape(parts[0]) + r'\s*$', re.IGNORECASE)
+        beg = re.compile(r'^(\s*)' + re.escape(''.join(parts[1:])), re.IGNORECASE)
+        lens = [len(p) for p in parts[1:-1]]             # дефисы внутри продолжения («00-00» после «000-»)
+        for L in lines:
+            if end.search(L['text']):
+                L['text'] = L['text'].rstrip() + '-'
+            m = lens and beg.match(L['text'])
+            if m:
+                L['text'] = hyphenate(m.group(0), [len(m.group(1))] + lens)
+
+
+def _expand_pictures(pictures, images, line_boxes, embedded, gray):
+    """Рамки картинок PDF (их знает движок, pdf.js — нет) дополняют рисунки по чернилу: светлые части фото
+    чернила не дают, а вырезать нужно всю картинку. Рисунок, лежащий в основном внутри рамки, расширяется до
+    неё; картинка вовсе без чернала (светлая фотография) сама становится рисунком, если в ней на растре что-то
+    видно. Строка текста, заходящая на рамку краем (подпись вплотную к фото, обрезанная картинка), мешает
+    расширению: вырезка не должна забирать текст. Текст целиком на картинке остаётся на ней — как на тёмной."""
     import numpy as np
+    H, W = gray.shape
+
+    def ov(a, b):
+        return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+    def area(b):
+        return max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+
+    out, used = [], set()
+    for im in images:
+        im = [max(0.0, min(float(W), float(im[0]))), max(0.0, min(float(H), float(im[1]))),
+              max(0.0, min(float(W), float(im[2]))), max(0.0, min(float(H), float(im[3])))]
+        if im[2] - im[0] < 3 or im[3] - im[1] < 3:
+            continue
+        hits = [k for k, p in enumerate(pictures) if ov(p, im) >= 0.5 * area(p)]
+        over = [ov(b, im) / area(b) for k, b in enumerate(line_boxes) if k not in embedded]
+        if any(0.2 <= v < 0.8 for v in over):
+            continue
+        if hits:
+            used.update(hits)
+            out.append(im + ['blob'])
+            continue
+        if any(v >= 0.2 for v in over):               # текст на светлой картинке: это строка с фоном, а не рисунок
+            continue
+        xa, ya, xb, yb = int(im[0]), int(im[1]), int(round(im[2])) + 1, int(round(im[3])) + 1
+        region = gray[ya:yb, xa:xb]
+        if not region.size:
+            continue
+        ring = np.concatenate([gray[max(0, ya - 4):ya, xa:xb].ravel(), gray[yb:min(H, yb + 4), xa:xb].ravel(),
+                               gray[ya:yb, max(0, xa - 4):xa].ravel(), gray[ya:yb, xb:min(W, xb + 4)].ravel()])
+        paper = float(np.percentile(ring if ring.size >= 40 else region, 90)) or 255.0
+        if float(np.mean(region < 0.92 * paper)) >= 0.03:   # невидимая картинка (маска, белый фон) рисунком не становится
+            out.append(im + ['blob'])
+    out.extend(p for k, p in enumerate(pictures) if k not in used)
+    return out
+
+
+def _rotated_labels(frags):
+    """Вертикальные надписи страницы (текст набран с поворотом на 90°: подпись у края чертежа, ярлык на фото)
+    собираются отдельно от строк — в строках им места нет. Куски одной надписи (печатались отдельными
+    командами) склеиваются в порядке чтения. Фрагмент: [x0, x1, базовая, кегль, флаги, текст, rot, y0, y1],
+    rot = 1 — читается снизу вверх, −1 — сверху вниз. Возвращает (надписи, горизонтальные фрагменты)."""
+    hor, ver = [], []
+    for f in frags:
+        (ver if len(f) > 8 and f[6] else hor).append(f)
+    labels = []
+    for f in sorted(ver, key=lambda f: (round(float(f[0]) * 2), -float(f[8]) if f[6] > 0 else float(f[7]))):   # с начала чтения
+        x0, x1, y0, y1, em = (float(v) for v in (f[0], f[1], f[7], f[8], f[3]))
+        em = max(em, 1.0)
+        s = str(f[5])
+        hit = None
+        for L in labels:
+            if L['rot'] != f[6] or abs(L['box'][0] - x0) > 0.4 * L['em'] or abs(L['box'][2] - x1) > 0.4 * L['em']:
+                continue
+            gap = (L['edge'] - y1) if f[6] > 0 else (y0 - L['edge'])   # за последним куском в направлении чтения
+            if -0.3 * L['em'] <= gap <= 1.5 * L['em']:
+                hit = L
+                break
+        if hit is None:
+            labels.append({'box': [x0, y0, x1, y1], 'em': em, 'flags': [int(f[4]) if len(f) > 4 else 0], 'text': s,
+                           'rot': int(f[6]), 'edge': y0 if f[6] > 0 else y1})
+            continue
+        if gap > 0.12 * em and not hit['text'].endswith(' ') and not s.startswith(' '):
+            hit['text'] += ' '
+        hit['text'] += s
+        hit['box'] = [min(hit['box'][0], x0), min(hit['box'][1], y0), max(hit['box'][2], x1), max(hit['box'][3], y1)]
+        hit['em'] = max(hit['em'], em)
+        hit['flags'].append(int(f[4]) if len(f) > 4 else 0)
+        hit['edge'] = y0 if f[6] > 0 else y1
+    return labels, hor
+
+
+def _text_layout(frags, gray, color=None, images=(), soft=()):
+    """Макет страницы текстового PDF: строки из фрагментов слоя, расчерченные таблицы и рисунки
+    по растру, абзацы в порядке чтения. images — рамки картинок страницы в пикселях растра (из PDF, /pdfinfo),
+    soft — слова слоя с мягким дефисом. Вертикальные надписи — в конце списка строк, с признаком rot."""
+    import numpy as np
+    labels, frags = _rotated_labels(frags)
     lines = _assemble_frags(frags)
     tables, pictures, marks, frame, shades = [], [], {}, None, []
     em = 10.0
     if lines:
         em = float(np.median([L['em'] for L in lines])) or 10.0
+    embed = set()
     if len(lines) >= 2:
         text_h = _text_height(lines)
         boxes = [L['box'] for L in lines]
         try:
-            found, marks, frames = _ruled_tables(gray, boxes, text_h)
+            found, marks, frames = _ruled_tables(gray, boxes, text_h, images)
             cuts = _rule_cuts(found, lines, em, frags)
             if cuts:                                       # текст соседних клеток слипся в строку — делим по линейке
                 lines = _cut_lines(lines, cuts, frags)
                 boxes = [L['box'] for L in lines]
-                found, marks, frames = _ruled_tables(gray, boxes, text_h)
+                found, marks, frames = _ruled_tables(gray, boxes, text_h, images)
             tables = found
             frame = frames[0] if frames else None
         except Exception as e:                             # таблицы — только дополнение к строкам
@@ -1558,19 +1724,31 @@ def _text_layout(frags, gray, color=None):
             # а правый край фрагмента бывает короче последнего знака (pdf.js не считает в ширину мягкий дефис)
             wide = [[L['box'][0] - 0.15 * L['em'], L['box'][1] - 0.2 * L['em'], L['box'][2] + 0.4 * L['em'], L['box'][3] + 0.1 * L['em']]
                     for L in lines]
-            pictures, embed, _, shades = _page_graphics(gray, [{'box': b, 'i': k, 't': lines[k].get('t')} for k, b in enumerate(wide)],
+            wide += [[L['box'][0] - 0.2 * L['em'], L['box'][1] - 0.2 * L['em'], L['box'][2] + 0.2 * L['em'], L['box'][3] + 0.2 * L['em']] for L in labels]
+            pictures, embed, _, shades = _page_graphics(gray, [{'box': b, 'i': k, 't': lines[k].get('t') if k < len(lines) else None}
+                                                               for k, b in enumerate(wide)],
                                                         [r for t in tables for r in t['rules']], text_h, color=color, tables=tables, protect=wide)
             for k in embed:
-                lines[k]['pic'] = 1
+                if k < len(lines):
+                    lines[k]['pic'] = 1
         except Exception as e:
             INDRA.setdefault('warnings', []).append(f'pictures: {type(e).__name__}: {e}'[:200])
+    if images:
+        try:
+            pictures = _expand_pictures(pictures, images, [L['box'] for L in lines] + [L['box'] for L in labels], embed, gray)
+        except Exception as e:                                 # рамки картинок — только дополнение к чернилу
+            INDRA.setdefault('warnings', []).append(f'images: {type(e).__name__}: {e}'[:200])
     for L in lines:
         L['text'] = _line_text(L, frags)
+    if soft:
+        _restore_hyphens(lines, soft)
+    blocks = _reading_blocks(lines, tables, marks, em)
     return {'width': int(gray.shape[1]), 'height': int(gray.shape[0]),
             'lines': [{'box': [round(float(v), 1) for v in L['box']], 'em': round(float(L['em']), 2),
                        'bold': sum(1 for f in L['flags'] if f & 1) * 2 > len(L['flags']), 'italic': any(f & 2 for f in L['flags']),
-                       'text': L['text'], **({'t': L['t']} if 't' in L else {}), **({'pic': 1} if 'pic' in L else {})} for L in lines],
-            'blocks': _reading_blocks(lines, tables, marks, em), 'tables': tables, 'pictures': pictures, 'frame': frame, 'shades': shades}
+                       'text': L['text'], **({'t': L['t']} if 't' in L else {}), **({'pic': 1} if 'pic' in L else {}),
+                       **({'rot': L['rot']} if 'rot' in L else {})} for L in lines + labels],
+            'blocks': blocks, 'tables': tables, 'pictures': pictures, 'frame': frame, 'shades': shades}
 
 
 # ---------------------------------------------------------------- мелкая печать
@@ -2266,7 +2444,10 @@ def layout_image_bytes(data):
     if img is None:
         raise RuntimeError('Не удалось прочитать изображение')
     frags = [f for f in (req.get('frags') or []) if isinstance(f, (list, tuple)) and len(f) >= 4]
-    res = _text_layout(frags, _to_gray(img), img)
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    images = [list(im[:4]) for im in (req.get('images') or []) if isinstance(im, (list, tuple)) and len(im) >= 4 and all(num(v) for v in im[:4])]
+    soft = [w for w in (req.get('soft') or []) if isinstance(w, str)]
+    res = _text_layout(frags, _to_gray(img), img, images=images, soft=soft)
     res['ok'] = True
     return res
 
@@ -2393,6 +2574,57 @@ class BadInput(Exception):
     """Файл не тот, за который себя выдаёт. Отдаём 422, а не 500."""
 
 
+PICK_MAX_BYTES = 160 * 1024 * 1024    # /pick несёт PDF и оба DOCX в base64; запрос больше — сравнивать нечем
+
+
+def pdf_info_bytes(data):
+    """/pdfinfo — о каждой странице то, чего не даёт pdf.js: слова текстового слоя с мягким дефисом (pdf.js его
+    выбрасывает, а на странице это напечатанный дефис) и рамки картинок (светлые части фото чернила не дают).
+    Координаты — показанной страницы (с её поворотом), в пунктах; рамки крупнее полстраницы (фон, скан с текстовым
+    слоем) не возвращаются: страница — не рисунок."""
+    import fitz  # PyMuPDF ставится вместе с pdf2docx
+    if not data.startswith(b'%PDF-'):
+        raise BadInput('это не PDF')
+
+    def proper(r):                                      # поворот страницы даёт координаты в обратном порядке
+        return fitz.Rect(min(r.x0, r.x1), min(r.y0, r.y1), max(r.x0, r.x1), max(r.y0, r.y1))
+
+    pages = []
+    with fitz.open(stream=data, filetype='pdf') as doc:
+        for page in doc:
+            w, h = page.rect.width, page.rect.height          # страница как её показывают (с её поворотом)
+            shown = fitz.Rect(0, 0, w, h)
+            images = []
+            for info in page.get_image_info():                # рамка картинки дана в неповёрнутых координатах
+                r = proper(fitz.Rect(info['bbox']) * page.rotation_matrix) & shown
+                if r.is_valid and r.width > 2 and r.height > 2 and r.get_area() < 0.5 * w * h:
+                    images.append([round(v, 1) for v in r])
+            pages.append({'w': round(w, 1), 'h': round(h, 1), 'soft': [wd[4] for wd in page.get_text('words') if '\xad' in wd[4]],
+                          'images': images})
+    return {'ok': True, 'pages': pages}
+
+
+def pick_best(body):
+    """Запрос /pick: {pdf, variants: [{label, docx, readsScans}]} — файлы в base64. Здесь проверяются
+    подписи файлов, сверяет варианты с PDF univerter_fidelity.pick_docx."""
+    try:
+        req = json.loads(body.decode('utf-8'))
+        pdf = base64.b64decode(''.join(str(req['pdf']).split()), validate=True)
+        variants = [{'label': str(v.get('label') or 'вариант'),
+                     'data': base64.b64decode(''.join(str(v['docx']).split()), validate=True),
+                     'readsScans': bool(v.get('readsScans', True))} for v in req['variants']]
+    except Exception as e:
+        raise BadInput(f'неверный запрос: {type(e).__name__}: {e}'[:300])
+    if not pdf.startswith(b'%PDF-'):
+        raise BadInput('в поле pdf не PDF')
+    if not 1 <= len(variants) <= 4:
+        raise BadInput('нужен хотя бы один вариант')
+    for v in variants:
+        if not v['data'].startswith(b'PK'):
+            raise BadInput(f'вариант «{v["label"]}» — не DOCX')
+    return fid.pick_docx(pdf, variants)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'UniverterLocal/1'
 
@@ -2476,7 +2708,7 @@ class Handler(BaseHTTPRequestHandler):
             self._drain_body(declared)
             return self._json(403, {'error': 'origin not allowed'})
         url = urllib.parse.urlparse(self.path)
-        if url.path not in ('/convert', '/ocr', '/layout'):
+        if url.path not in ('/convert', '/ocr', '/layout', '/pick', '/pdfinfo'):
             self._drain_body(declared)
             return self._json(404, {'error': 'not found'})
         to = urllib.parse.parse_qs(url.query).get('to', [''])[0]
@@ -2492,13 +2724,14 @@ class Handler(BaseHTTPRequestHandler):
             length = 0
         if length <= 0:
             return self._json(400, {'error': 'пустой запрос: нужен файл в теле'})
-        if length > MAX_BYTES:
+        limit = PICK_MAX_BYTES if url.path == '/pick' else MAX_BYTES
+        if length > limit:
             self._drain_body(length)
-            return self._json(413, {'error': f'файл больше {MAX_BYTES // 1048576} МБ'})
+            return self._json(413, {'error': f'запрос больше {limit // 1048576} МБ'})
 
         td = tempfile.mkdtemp(prefix='univerter_req_')
         try:
-            src = Path(td) / ('input.json' if url.path == '/layout' else 'input.docx' if to == 'pdf' else 'input.pdf')
+            src = Path(td) / ('input.json' if url.path in ('/layout', '/pick') else 'input.docx' if to == 'pdf' else 'input.pdf')
             remaining = length
             with open(src, 'wb') as f:                    # пишем на диск потоком, а не держим 300 МБ в RAM
                 while remaining > 0:
@@ -2509,6 +2742,22 @@ class Handler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
             if remaining:
                 return self._json(400, {'error': 'загрузка прервана: получено меньше заявленного размера'})
+
+            if url.path == '/pick':                       # два DOCX одного PDF: какой сохранил содержание
+                try:
+                    return self._json(200, pick_best(src.read_bytes()))
+                except BadInput as e:
+                    return self._json(422, {'error': str(e)[:400], 'code': 'bad_input'})
+                except Exception as e:
+                    return self._json(500, {'error': f'{type(e).__name__}: {e}'[:400]})
+
+            if url.path == '/pdfinfo':                   # слова с мягким дефисом и рамки картинок — по страницам PDF
+                try:
+                    return self._json(200, pdf_info_bytes(src.read_bytes()))
+                except BadInput as e:
+                    return self._json(422, {'error': str(e)[:400], 'code': 'bad_input'})
+                except Exception as e:
+                    return self._json(500, {'error': f'{type(e).__name__}: {e}'[:400]})
 
             if url.path == '/layout':                     # макет текстового слоя: растр + фрагменты, без распознавания
                 try:

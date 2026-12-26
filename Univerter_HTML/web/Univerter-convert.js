@@ -33,12 +33,16 @@ function normalizeResults(result, item) {
   const arr = (Array.isArray(result) ? result : [result]).filter(r => r && r.blob && r.blob.size > 0);
   if (!arr.length) throw new Error('Конвертация не дала результата');
   const base = getBaseName(item.newName);
+  // несколько результатов — страницы файла (у каждой свой номер) либо варианты одного файла
+  // (PDF → DOCX: оба с недостатками): «Имя_стр2.docx», «Имя (движок).docx» и «Имя (макет).docx»
+  const variants = arr.length > 1 && arr.every(r => r.tag);
   return arr.map((r, i) => {
     const ext = getExtension(r.name) || item.targetExt;
     const m = /_стр(\d+)\.[^.]+$/.exec(r.name || '');
     const pageNo = m ? m[1] : i + 1; // сохраняем реальный номер страницы
+    const tag = r.tag ? ` (${r.tag})` : '';
     return Object.assign({}, r, {
-      name: arr.length > 1 ? `${base}_стр${pageNo}.${ext}` : `${base}.${ext}`
+      name: arr.length > 1 && !variants ? `${base}_стр${pageNo}.${ext}` : `${base}${tag}.${ext}`
     });
   });
 }
@@ -100,6 +104,7 @@ async function startConversion() {
   filesToProcess.forEach((item, i) => {
     item.result = null;
     item.errorDetails = null;
+    item.pickNote = null;
     updateFileProgress(i, 0, '');
     updateFileStatus(i, item.skipped ? 'ignored' : 'processing', item.skipped ? '⏭️ Пропущен' : '⏳ В очереди');
   });
@@ -138,9 +143,14 @@ async function startConversion() {
             updateFileStatus(i, 'processing', '⚙️ Обработка');
             const raw = await convertFile(item.file, item.targetExt, i);
             item.result = normalizeResults(raw, item);
-            updateFileStatus(i, 'ready', '✓ Готово');
+            if (item.pickNote) {                        // PDF → DOCX: оба варианта с недостатками, сохранены оба
+              updateFileStatus(i, 'fallback', '⚠️ Два варианта', item.pickNote);
+              fallbacks++;
+            } else {
+              updateFileStatus(i, 'ready', '✓ Готово');
+              success++;
+            }
             updateFileProgress(i, 100, '');
-            success++;
           } catch (convErr) {
             if (stopRequested) throw convErr;
             if (convErr && convErr.skip) {                       // нет полезной информации: не ошибка и не результат
@@ -290,18 +300,22 @@ async function convertFile(file, targetExt, index) {
   if (!ext) throw new Error('Не поддерживается: неизвестный тип файла');
   if (ext === targetExt) return { name: `${baseName}.${ext}`, blob: file };
 
-  // DOCX ↔ PDF: сначала локальный движок (максимум оформления), при сбое — браузерный режим
-  const helperTo = (ext === 'docx' && targetExt === 'pdf') ? 'pdf' : (ext === 'pdf' && targetExt === 'docx') ? 'docx' : null;
+  // DOCX → PDF: сначала локальный движок (максимум оформления), при сбое — браузерный режим.
+  // PDF → DOCX с движком: оба пути и сверка с PDF — сохраняется тот, где содержание на месте (convertPdfDocxBest)
   const useHelperEl = document.getElementById('useHelper');
-  // PDF → DOCX со страницами-сканами движок не читает (страница выходит картинкой): их ведёт браузерный путь
-  if (helperTo && useHelperEl && useHelperEl.checked && helperCan(helperTo) && !(helperTo === 'docx' && await pdfNeedsOcr(file))) {
+  const withHelper = useHelperEl && useHelperEl.checked;
+  if (ext === 'docx' && targetExt === 'pdf' && withHelper && helperCan('pdf')) {
     try {
-      return await convertViaHelper(file, helperTo, index, baseName);
+      return await convertViaHelper(file, 'pdf', index, baseName);
     } catch (e) {
       if (stopRequested) throw e;
       console.warn('Локальный движок не справился:', e);
       showNotice(`«${file.name}»: локальный движок не справился (${e.message}). Использую браузерный режим.`, 'warn');
     }
+  }
+
+  if (ext === 'pdf' && targetExt === 'docx' && withHelper && helperCan('docx')) {
+    return convertPdfDocxBest(file, index, baseName);
   }
 
   if (ext === 'pdf') return convertPdf(file, targetExt, index, baseName);
@@ -321,6 +335,82 @@ async function convertFile(file, targetExt, index) {
   }
 
   throw new Error(`Не поддерживается: ${ext} → ${targetExt}`);
+}
+
+/* ============================================================
+   PDF → DOCX: движок, затем браузерный макет — сохраняется лучший
+   Движок (pdf2docx) переносит оформление, но на части файлов клеит слова на переноса́х строк, режет текст
+   у края и не читает сканы; браузерный макет собирает страницу заново и читает сканы, но упрощает
+   оформление и на части файлов теряет слова. Оба DOCX сверяются с самим PDF на сервере (/pick):
+   годится тот, где всё содержание на месте. Годятся оба — остаётся вариант движка (оформление);
+   не годятся оба — сохраняются оба с перечнем недостатков.
+   ============================================================ */
+const PICK_MAX_UPLOAD = 100 * 1024 * 1024;   // PDF и оба DOCX вместе: больше — запрос сверки не отправляется
+
+function base64Of(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(r.error || new Error('не удалось прочитать файл'));
+    r.readAsDataURL(blob);
+  });
+}
+
+/* Сверка обоих вариантов с PDF: {winner: 0 | 1 | -1, variants: [{failed: [...]}]}. null — сверить не удалось
+   (движок старой версии без /pick, слишком велик файл, сбой): тогда действует прежнее правило выбора. */
+async function pickDocxVariant(file, engine, layout, index) {
+  if (file.size + engine.size + layout.size > PICK_MAX_UPLOAD) return null;
+  try {
+    updateFileStatus(index, 'processing', '⚖️ Сверка вариантов');
+    updateFileProgress(index, 100, 'Сверка вариантов с PDF...');
+    const body = JSON.stringify({ pdf: await base64Of(file), variants: [
+      { label: 'движок', docx: await base64Of(engine), readsScans: false },
+      { label: 'макет', docx: await base64Of(layout), readsScans: true }] });
+    const res = await rejectOnStop(fetchAbortable(`${helperInfo.url}/pick`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }, 10 * 60 * 1000, 'сверка вариантов'));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    return j && j.ok && Number.isInteger(j.winner) && Array.isArray(j.variants) && j.variants.length === 2 ? j : null;
+  } catch (e) {
+    if (stopRequested) throw e;
+    console.warn('Сверка вариантов не удалась:', e);
+    return null;
+  }
+}
+
+async function convertPdfDocxBest(file, index, baseName) {
+  const kinds = await pdfPageKinds(file);
+  if (!kinds.text) return convertPdf(file, 'docx', index, baseName);   // целиком скан: движок читает только текстовый слой
+  let engine = null, engineErr = null, layout = null;
+  try { engine = await convertViaHelper(file, 'docx', index, baseName); }
+  catch (e) {
+    if (stopRequested) throw e;
+    engineErr = e;
+    console.warn('Локальный движок не справился:', e);
+  }
+  try { layout = await convertPdf(file, 'docx', index, baseName); }
+  catch (e) {
+    if (stopRequested || (e && e.skip)) throw e;
+    if (!engine) {                                 // не получилось ни там, ни там: ошибка макета, с неудачей движка в подробностях
+      if (engineErr) (e.attempts = e.attempts || []).unshift({ method: 'Локальный движок (pdf2docx)', success: false, error: engineErr.message });
+      throw e;
+    }
+    console.warn('Браузерный макет не собрался — сохранён вариант движка:', e);
+    showNotice(`«${file.name}»: браузерный макет не собрался (${e.message}). Сохранён вариант локального движка.`, 'warn');
+    return engine;
+  }
+  const verdict = !engine || Array.isArray(layout) ? null : await pickDocxVariant(file, engine.blob, layout.blob, index);
+  if (!verdict) return kinds.scan || !engine ? layout : engine;   // сверить не удалось: файл со сканами (или движок не справился) ведёт макет, текстовый — движок
+  const [ev, lv] = verdict.variants;
+  if (verdict.winner === 0) return engine;
+  if (verdict.winner === 1) {
+    showNotice(`«${file.name}»: сохранён браузерный макет — вариант движка не прошёл сверку с PDF (${ev.failed.join(', ')}).`, 'warn');
+    return layout;
+  }
+  const variant = (r, tag) => Object.assign({}, r, { tag });
+  filesToProcess[index].pickNote = '<strong>Оба варианта с недостатками — сохранены оба</strong><br>' +
+    `движок: ${escapeHtml(ev.failed.join(', '))}<br>макет: ${escapeHtml(lv.failed.join(', '))}`;
+  return [variant(engine, 'движок'), variant(layout, 'макет')];
 }
 
 /* Очистка и нормализация Markdown после конвертации */
@@ -436,25 +526,30 @@ async function convertPdf(file, targetExt, index, baseName) {
       return results;
     }
 
-    file._docText = '';
-    file._docHeadings = [];
-    let usefulOcrPages = 0;
-    let reliableOcr = false;                       // хоть одна страница распознана надёжно — имя по содержимому возможно
-    let text = '';
-    const images = [];
-    const textPageNums = [];
-    let ocrPages = 0;
-    const pageSpecs = [];                            // DOCX: макет и растр каждой страницы — для сборки по макету
+  // чего pdf.js не даёт: мягкие дефисы текстового слоя (pdf.js их выбрасывает — «мастерэксперт») и рамки
+  // картинок (светлое фото целиком, а не его тёмная полоса); их сообщает движок, без него — как раньше
+  const facts = typeof helperInfo !== 'undefined' && helperInfo && helperInfo.url && ['md', 'docx'].includes(targetExt) ? await pdfInfo(file) : null;
+  file._docText = '';
+  file._docHeadings = [];
+  let usefulOcrPages = 0;
+  let reliableOcr = false;                       // хоть одна страница распознана надёжно — имя по содержимому возможно
+  let text = '';
+  const images = [];
+  const textPageNums = [];
+  let ocrPages = 0;
+  const pageSpecs = [];                            // DOCX: макет и растр каждой страницы — для сборки по макету
 
     for (let p = 1; p <= info.pages; p++) {
       throwIfStopped();
       updateFileProgress(index, ((p - 1) / info.pages) * 100, `Стр. ${p}/${info.pages}`);
+      const pf = (facts && facts.pages[p - 1]) || null;
 
       // Решение «текст или OCR» принимается для каждой страницы отдельно
       let pageText = '', scan = null;
       try {
         const page = await pdf.getPage(p);
         pageText = await extractPageText(page);
+        if (pf && pf.soft && pf.soft.length) pageText = softHyphenText(pageText, pf.soft);
         if (!(pageText.replace(/\s/g, '').length >= CONFIG.minPageTextChars && isTextReadable(pageText))) scan = await scanPageBitmap(page);   // без текстового слоя: растр картинки страницы как есть
         page.cleanup();
       } catch (e) { console.warn(`Текст стр. ${p} не извлечён:`, e); }
@@ -463,7 +558,7 @@ async function convertPdf(file, targetExt, index, baseName) {
         text += `## Страница ${p}\n\n${pageText}\n\n`;
         textPageNums.push(p);
         if (p <= 3) file._docText = ((file._docText || '') + '\n' + pageText).slice(0, DOC_TEXT_MAX);
-        if (targetExt === 'docx') pageSpecs.push(await textPageSpec(pdf, p, index, info.pages));   // в DOCX страница — макетом, а не картинкой
+        if (targetExt === 'docx') pageSpecs.push(await textPageSpec(pdf, p, index, info.pages, pf));   // в DOCX страница — макетом, а не картинкой
         continue;
       }
 
@@ -878,6 +973,7 @@ async function retrySingleFile(index) {
   try {
     item.pdfInfo = null;
     item.errorDetails = null;
+    item.pickNote = null;
     item.result = null;
     rebuildConvertedFiles();
 
@@ -888,9 +984,9 @@ async function retrySingleFile(index) {
     item.result = normalizeResults(raw, item);
     await renameByContent(index, item);
     rebuildConvertedFiles();
-    updateFileStatus(index, 'ready', '✓ Готово');
+    updateFileStatus(index, item.pickNote ? 'fallback' : 'ready', item.pickNote ? '⚠️ Два варианта' : '✓ Готово', item.pickNote);
     updateFileProgress(index, 100, '');
-    showNotice(`✓ Файл «${item.file.name}» успешно обработан при повторе`);
+    showNotice(item.pickNote ? `⚠️ «${item.file.name}»: оба варианта с недостатками, сохранены оба` : `✓ Файл «${item.file.name}» успешно обработан при повторе`, item.pickNote ? 'warn' : 'ok');
   } catch (err) {
     if (err && err.skip) {
       item.result = null;

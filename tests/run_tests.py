@@ -545,6 +545,311 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             except Exception:
                 srv.kill()
 
+    # ------------------------------------------------------------------ 12a
+    section('12a. PDF → DOCX — выбор лучшего варианта: /pdfinfo, /pick, мягкие дефисы, рамки картинок')
+    try:
+        import importlib, io, zipfile
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz                      # старые сборки PyMuPDF
+        have_fitz = True
+    except ImportError:
+        have_fitz = False
+    if not have_fitz:
+        skip('выбор лучшего варианта', 'нужен PyMuPDF (ставится вместе с pdf2docx)')
+    else:
+        from collections import Counter
+        import socket, time, urllib.error, urllib.request
+        sys.path.insert(0, str(SERVER_PY.parent))
+        srvmod = importlib.import_module('univerter_server')
+        fid = importlib.import_module('univerter_fidelity')
+        # мягкий дефис (U+00AD) pdf.js выбрасывает: слово выходит слитым, а на странице это напечатанный дефис
+        L = lambda t: {'text': t}
+        lines = [L('подписывает мастерэксперт. По окончании'), L('СанктПетербурге. Заявка'), L('тел. (812) 0000000'),
+                 L('Результаты подписывает кото'), L('рый был здесь')]
+        srvmod._restore_hyphens(lines, ['мастер\xadэксперт.', 'Санкт\xadПетербурге.', '000\xad00\xad00', 'кото\xadрый'])
+        got = [l['text'] for l in lines]
+        check('мягкий дефис: дефис возвращён в слово внутри строки (заглавные на месте) и на конец строки перед переносом',
+              got == ['подписывает мастер-эксперт. По окончании', 'Санкт-Петербурге. Заявка', 'тел. (812) 000-00-00',
+                      'Результаты подписывает кото-', 'рый был здесь'], str(got))
+
+        # сверка DOCX с PDF: минимальный документ собирается в памяти
+        def mkdocx(paras=(), cells=(), pics=()):
+            body = ''.join(f'<w:p><w:r><w:t>{t}</w:t></w:r></w:p>' for t in paras)
+            if cells:
+                body += '<w:tbl><w:tr>' + ''.join(f'<w:tc><w:p><w:r><w:t>{c}</w:t></w:r></w:p></w:tc>' for c in cells) + '</w:tr></w:tbl>'
+            body += ''.join(f'<w:r><w:drawing><wp:extent cx="{int(w * 12700)}" cy="{int(h * 12700)}"/></w:drawing></w:r>' for w, h in pics)
+            body += '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>'          # A4, как у PDF
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+                z.writestr('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                             'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>' + body + '</w:body></w:document>')
+            return buf.getvalue()
+        line1, line2 = 'подписывает мастер\xadэксперт. По окончании', 'Санкт\xadПетербурге. тел. 000\xad00\xad00'
+        words = ['поступили', 'материалы', 'на', 'склад', 'кол-во'] + [f'слово{i}' for i in range(1, 18)]
+        text = ' '.join(words)
+        good_paras = [line1.replace('\xad', '-'), line2.replace('\xad', '-'), text]
+        CELLS = ['наименование', 'услуги', 'доставка']
+        facts = {'tokens': Counter(fid._pick_tokens(' '.join(good_paras))), 'adjacent': {'поступилиматериалы'},
+                 'pairs': {ab for p in good_paras for ab in zip(fid._pick_tokens(p), fid._pick_tokens(p)[1:])},
+                 'cells': [[c] for c in CELLS], 'images': [(146.7, 110.0, 595.0, 842.0)], 'scans': 0}
+        whole = mkdocx(good_paras, CELLS, [(146.7, 110)])
+        check('сверка: текст, клетки таблицы и рисунок на месте — замечаний нет', fid.check_docx(whole, facts) == [], str(fid.check_docx(whole, facts)))
+        small = mkdocx(good_paras, CELLS, [(80, 60)])                        # рисунок в узкой колонке уменьшен вдвое
+        check('сверка: уменьшенный рисунок — не потеря', fid.check_docx(small, facts) == [], str(fid.check_docx(small, facts)))
+        r = ' '.join(fid.check_docx(mkdocx([p.replace('поступили материалы', 'поступилиматериалы').replace('кол-во', 'колво') for p in good_paras],
+                                          CELLS[:1], [(13, 110)]), facts))
+        check('сверка: склеенные слова, слово без дефиса, потерянные клетки и срезанное до полосы фото замечены',
+              all(k in r for k in ('склеены слова', 'слов без дефиса', 'клетки таблицы не на месте: 2 из 3', 'рисунки не на месте')), r)
+        r = ' '.join(fid.check_docx(mkdocx([p.replace(' склад', ' скла') for p in good_paras], CELLS, [(146.7, 110)]), facts))
+        check('сверка: потерянное слово замечено, лишних претензий нет', r == f"потеряно {round(100 / sum(facts['tokens'].values()))} % слов", r)
+        chopped = ['слово1 слово2 слово3 поступили', 'материалы на склад слово5 окончании', 'слово7 слово8 слово9 подписывает.'] + [f'слово{i} слово{i + 1}.' for i in range(10, 17, 2)]
+        r = ' '.join(fid.check_docx(mkdocx(chopped + good_paras, CELLS, [(146.7, 110)]), facts))
+        check('сверка: абзац, разбитый по строкам, замечен', r == 'абзацы разбиты по строкам: 2', r)
+        r = ' '.join(fid.check_docx(mkdocx([' '.join(reversed(fid._pick_tokens(p))) for p in good_paras], CELLS, [(146.7, 110)]), facts))
+        check('сверка: все слова на месте, но вразнобой (повёрнутая страница) — замечено', r == 'перепутан порядок слов: 0 % соседних слов на месте', r)
+        check('сверка: страницы-сканы, оставленные картинками, замечены (а читающему сканы варианту не вменяются)',
+              fid.check_docx(whole, dict(facts, scans=1), reads_scans=False) == ['страницы-сканы остались картинками: 1']
+              and fid.check_docx(whole, dict(facts, scans=1)) == [])
+        bad = mkdocx([p.replace('поступили материалы', 'поступилиматериалы') for p in good_paras], CELLS, [(146.7, 110)])
+        real_facts = fid.pdf_facts
+        fid.pdf_facts = lambda data: facts
+        try:
+            v = lambda *vs: fid.pick_docx(b'%PDF-1.4', [{'label': 'в', 'data': a, 'readsScans': False} for a in vs])['winner']
+            check('выбор: годится один — он и побеждает, в каком бы порядке ни шёл', v(whole, bad) == 0 and v(bad, whole) == 1)
+            check('выбор: годятся оба — остаётся вариант движка (первый)', v(whole, whole) == 0)
+            check('выбор: не годятся оба — сохраняются оба', v(bad, bad) == -1)
+        finally:
+            fid.pdf_facts = real_facts
+        if have_cv:
+            import numpy as np
+            gray = np.full((200, 300), 255, np.uint8)
+            gray[100:200, 50:250] = 230
+            gray[100:200, 50:60] = 40                                               # светлое фото с тёмной полосой слева
+            strip, full = [[50, 100, 60, 200, 'blob']], [[50, 100, 250, 200, 'blob']]
+            check('рамка картинки: рисунок по чернилу расширен до всей фотографии', srvmod._expand_pictures(strip, [[50, 100, 250, 200]], [[10, 10, 90, 20]], set(), gray) == full)
+            check('рамка картинки: текст, заходящий на неё краем, расширению мешает', srvmod._expand_pictures(strip, [[50, 100, 250, 200]], [[240, 120, 290, 130]], set(), gray) == strip)
+            check('рамка картинки: фото вовсе без чернала становится рисунком', srvmod._expand_pictures([], [[50, 100, 250, 200]], [[10, 10, 90, 20]], set(), gray) == full)
+            check('рамка картинки: невидимая картинка (белая маска) рисунком не становится', srvmod._expand_pictures([], [[50, 100, 250, 200]], [], set(), np.full((200, 300), 255, np.uint8)) == [])
+
+        # движок: тестовый PDF с мягкими дефисами, картинкой и поворотом
+        font = Path(__import__('os').environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'arial.ttf'
+        if not font.exists():
+            skip('движок: /pdfinfo и /pick', 'нужен шрифт с кириллицей (Windows Fonts arial.ttf)')
+        else:
+            doc = fitz.open()
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_font(fontname='F', fontfile=str(font))
+            pg.insert_text((40, 60), line1, fontname='F', fontsize=11)
+            pg.insert_text((40, 80), line2, fontname='F', fontsize=11)
+            pg.insert_text((40, 100), ' '.join(words[:11]), fontname='F', fontsize=10)   # в две строки: за край листа текст не выносится
+            pg.insert_text((40, 114), ' '.join(words[11:]), fontname='F', fontsize=10)
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 40, 30))
+            pix.clear_with(200)
+            pg.insert_image(fitz.Rect(380, 485, 540, 595), pixmap=pix)
+            pdfb = doc.tobytes()
+            pg.set_rotation(90)
+            rotb = doc.tobytes()
+            doc.close()
+            doc = fitz.open(); doc.insert_pdf(fitz.open('pdf', pdfb))
+            pg2 = doc.new_page(width=595, height=842); pg2.set_rotation(90)     # вторая страница — пустая и повёрнутая
+            twob = doc.tobytes()
+            doc.close()
+            doc = fitz.open(); pg3 = doc.new_page(width=595, height=842); pg3.insert_font(fontname='F', fontfile=str(font))
+            pg3.insert_text((40, 80), 'Поставщик принял товар в полном объёме', fontname='F', fontsize=11)
+            pg3.insert_text((40, 100), 'Претензий не имеет.', fontname='F', fontsize=11)
+            pg3.insert_text((560, 400), 'Образец № 12', fontname='F', fontsize=10, rotate=90)     # вертикальная надпись у правого края
+            lab = doc.tobytes()
+            doc.close()
+
+            # повёрнутая страница: рамки рисунков — на показанном листе; текст набран стоймя — лист читают повёрнутым
+            dims = lambda f: [(round(w), round(h), round(pw), round(ph)) for w, h, pw, ph in f['images']]
+            fa, fb = fid.pdf_facts(pdfb), fid.pdf_facts(rotb)
+            sideways = mkdocx(good_paras, CELLS, [(110, 146.7)])          # рисунок как на повёрнутом листе: стоймя
+            check('сверка: рамка рисунка дана на показанном листе; страница, набранная стоймя, отмечена',
+                  dims(fa) == [(147, 110, 595, 842)] and dims(fb) == [(110, 147, 842, 595)] and fa['side'] == set() and fb['side'] == {0},
+                  f'{dims(fa)} {fa["side"]} / {dims(fb)} {fb["side"]}')
+            check('сверка: рисунок страницы, читаемой стоймя, годится и как на листе, и развёрнутым к чтению; на прямой странице стоймя — брак',
+                  fid.check_docx(sideways, fb) == [] and fid.check_docx(whole, fb) == []
+                  and fid.check_docx(sideways, fa) == ['рисунки не на месте: 1 из 1'],
+                  str((fid.check_docx(sideways, fb), fid.check_docx(whole, fb), fid.check_docx(sideways, fa))))
+            FAKE = ROOT / 'tests' / 'fake_indra'
+            launcher = tmp / 'fake_server2.py'
+            launcher.write_text('import sys, runpy\n'
+                                f'sys.path.insert(0, r"{FAKE}")\n'
+                                'sys.argv = ["univerter_server.py", "--port", sys.argv[1]]\n'
+                                f'runpy.run_path(r"{SERVER_PY}", run_name="__main__")\n', encoding='utf-8')
+            s = socket.socket(); s.bind(('127.0.0.1', 0)); port2 = s.getsockname()[1]; s.close()
+            env = dict(**__import__('os').environ, UNIVERTER_NO_AUTOINSTALL='1')
+            srv2 = subprocess.Popen([sys.executable, str(launcher), str(port2)], env=env, cwd=str(tmp),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                base = f'http://127.0.0.1:{port2}'
+                for _ in range(40):
+                    try: urllib.request.urlopen(base + '/health', timeout=1); break
+                    except Exception: time.sleep(0.25)
+
+                def post(path, data, ctype='application/octet-stream'):
+                    req = urllib.request.Request(base + path, data=data, method='POST', headers={'Content-Type': ctype})
+                    try:
+                        with urllib.request.urlopen(req, timeout=60) as r:
+                            return r.status, json.loads(r.read())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read())
+                code, info = post('/pdfinfo', pdfb)
+                p = info['pages'][0] if code == 200 and info.get('pages') else {}
+                check('/pdfinfo: слова с мягким дефисом и рамка картинки (в пунктах показанной страницы)',
+                      code == 200 and info.get('ok') and p.get('w') == 595 and p.get('h') == 842
+                      and p.get('soft') == ['мастер\xadэксперт.', 'Санкт\xadПетербурге.', '000\xad00\xad00', 'кол\xadво']
+                      and len(p.get('images', [])) == 1 and abs(p['images'][0][3] - 595) < 1, str(info)[:300])
+                code, info = post('/pdfinfo', rotb)
+                p = info['pages'][0] if code == 200 and info.get('pages') else {}
+                check('/pdfinfo: повёрнутая страница — размеры и рамка картинки в показанных координатах',
+                      p.get('w') == 842 and p.get('h') == 595 and len(p.get('images', [])) == 1
+                      and p['images'][0][3] - p['images'][0][1] > p['images'][0][2] - p['images'][0][0], str(info)[:300])
+                code, info = post('/pdfinfo', b'not a pdf')
+                check('/pdfinfo: не-PDF даёт 422', code == 422, f'{code} {str(info)[:100]}')
+                b64 = lambda b: base64.b64encode(b).decode()
+                pick = lambda *vs: post('/pick', json.dumps({'pdf': b64(pdfb), 'variants': [{'label': 'v', 'docx': b64(v)} for v in vs]}).encode(), 'application/json')
+                code, info = pick(bad, whole)
+                check('/pick: вариант со склеенными словами против полного — побеждает полный',
+                      code == 200 and info.get('winner') == 1 and any('склеены' in f for f in info['variants'][0]['failed']) and info['variants'][1]['failed'] == [], str(info)[:300])
+                code, info = pick(whole, bad)
+                check('/pick: порядок вариантов учтён (побеждает первый)', code == 200 and info.get('winner') == 0, str(info)[:200])
+                code, info = pick(bad, bad)
+                check('/pick: не годится ни один — winner = -1 и перечень недостатков у каждого',
+                      code == 200 and info.get('winner') == -1 and all(v['failed'] for v in info['variants']), str(info)[:300])
+                code, info = post('/pick', b'{not json', 'application/json')
+                check('/pick: неверный запрос даёт 422', code == 422, f'{code} {str(info)[:100]}')
+                code, info = post('/pick', json.dumps({'pdf': b64(b'x'), 'variants': []}).encode(), 'application/json')
+                check('/pick: не-PDF и вариант без файла даёт 422', code == 422, f'{code} {str(info)[:100]}')
+                code, info = post('/pick', json.dumps({'pdf': b64(rotb), 'variants': [{'label': 'v', 'docx': b64(whole)}]}).encode(), 'application/json')
+                check('/pick: повёрнутая на 90° страница — вариант с рисунком в ориентации чтения годится',
+                      code == 200 and info.get('winner') == 0 and info['variants'][0]['failed'] == [], str(info)[:300])
+                if have_cv:
+                    import cv2
+                    img = np.full((300, 400, 3), 255, np.uint8)
+                    img[100:200, 50:250] = 230
+                    img[100:200, 50:60] = 40
+                    lay_req = {'image': 'data:image/png;base64,' + b64(cv2.imencode('.png', img)[1].tobytes()),
+                               'frags': [[60, 250, 60, 12, 0, 'подписывает мастерэксперт. По'], [60, 250, 262, 12, 0, 'слово1 слово2 слово3 поступили'], [60, 200, 276, 12, 0, 'материалы на склад']],
+                               'images': [[50, 100, 250, 200]], 'soft': ['мастер\xadэксперт.', 'поступили\xadматериалы']}
+                    code, lay = post('/layout', json.dumps(lay_req).encode(), 'application/json')
+                    check('/layout: мягкие дефисы возвращены в строки (в слове и на переносе), светлая картинка — рисунком',
+                          code == 200 and lay.get('ok') and [l['text'] for l in lay['lines']] == ['подписывает мастер-эксперт. По', 'слово1 слово2 слово3 поступили-', 'материалы на склад']
+                          and lay['pictures'] == [[50, 100, 250, 200, 'blob']], str(lay)[:400])
+                    # пробелы выключки шире кегля: просвет, закрытый текстом сверху и снизу, — не межа колонок
+                    white = np.full((300, 400, 3), 255, np.uint8)
+                    lay_req2 = {'image': 'data:image/png;base64,' + b64(cv2.imencode('.png', white)[1].tobytes()), 'images': [], 'soft': [],
+                                'frags': [[60, 360, 64, 12, 0, 'строка над просветом написана целиком'],
+                                          [60, 120, 80, 12, 0, 'Результаты'], [150, 230, 80, 12, 0, 'заносятся в'], [260, 350, 80, 12, 0, 'протокол,'],
+                                          [60, 360, 96, 12, 0, 'строка под просветом написана целиком'],
+                                          [40, 170, 140, 12, 0, 'левая колонка'], [200, 330, 140, 12, 0, 'правая колонка'],
+                                          [40, 170, 156, 12, 0, 'вторая слева'], [200, 330, 156, 12, 0, 'вторая справа'],
+                                          [370, 382, 150, 12, 0, 'Образец', 1, 150, 200], [370, 382, 100, 12, 0, '№ 12', 1, 100, 145],
+                                          [20, 32, 60, 12, 0, 'Копия', -1, 60, 90], [20, 32, 60, 12, 0, 'верна', -1, 95, 130]]}
+                    code, lay2 = post('/layout', json.dumps(lay_req2).encode(), 'application/json')
+                    rows = [l for l in lay2.get('lines', []) if not l.get('rot')] if code == 200 else []
+                    check('/layout: растянутые пробелы строку не рвут (просвет закрыт текстом сверху и снизу), межу колонок не склеивают',
+                          [l['text'] for l in rows] == ['строка над просветом написана целиком', 'Результаты заносятся в протокол,', 'строка под просветом написана целиком',
+                                                        'левая колонка', 'правая колонка', 'вторая слева', 'вторая справа'],
+                          str([(l['text'], l.get('rot')) for l in lay2.get('lines', [])]))
+                    check('/layout: вертикальные надписи собраны из кусков по порядку чтения и вынесены в конец строк',
+                          [(l['text'], l['rot']) for l in lay2.get('lines', []) if l.get('rot')] == [('Копия верна', -1), ('Образец № 12', 1)],
+                          str([(l['text'], l.get('rot')) for l in lay2.get('lines', [])]))
+                # страница приложения: те же правила в клиенте и порядок «движок → макет → сверка»
+                p4 = browser.new_page(viewport={'width': 1600, 'height': 1000}); p4_errors = []
+                p4.on('pageerror', lambda e: p4_errors.append(str(e)[:120]))
+                p4.goto(base + '/', wait_until='load'); p4.wait_for_timeout(1200)
+                r = p4.evaluate(r"""async ([b64, rotb64, sideb64, labelb64]) => {
+                    const load = s => { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < u.length; i++) u[i] = bin.charCodeAt(i); return u; };
+                    const out = {};
+                    out.hyph = softHyphenText(['подписывает ' + 'мастер' + 'эксперт. По', 'тел. (812) ' + '000' + '00' + '00',
+                        'Результаты подписывает ' + 'кото', 'рый был здесь'].join('\n'), ['мастер\xadэксперт.', '000\xad00\xad00', 'кото\xadрый']);
+                    out.pages = normalizeResults([{ name: 'a_стр1.png', blob: new Blob(['1']) }, { name: 'a_стр2.png', blob: new Blob(['2']) }], { newName: 'a.png', targetExt: 'png' }).map(x => x.name);
+                    out.variants = normalizeResults([{ name: 'a.docx', blob: new Blob(['1']), tag: 'движок' }, { name: 'a.docx', blob: new Blob(['2']), tag: 'макет' }], { newName: 'a.docx', targetExt: 'docx' }).map(x => x.name);
+                    out.kinds = await pdfPageKinds(new File([load(rotb64)], 'a.pdf'));
+                    helperInfo = { url: location.origin, pdf2docx: true, soffice: true };
+                    const log = []; let mode = {}, verdict = null;
+                    window.convertViaHelper = async () => { log.push('движок'); if (mode.engineFails) throw new Error('движок сломался'); return { name: 'a.docx', blob: new Blob(['E']) }; };
+                    window.convertPdf = async () => { log.push('макет'); if (mode.layoutFails) throw new Error('макет не собрался'); return { name: 'a.docx', blob: new Blob(['L']) }; };
+                    window.pdfPageKinds = async () => ({ text: 1, scan: mode.scan ? 1 : 0, rot: 0 });
+                    window.pickDocxVariant = async () => { log.push('сверка'); return verdict; };
+                    const run = async (label, m, v) => {
+                        mode = m; verdict = v; log.length = 0;
+                        filesToProcess.length = 0; fileList.innerHTML = '';
+                        filesToProcess.push({ file: new File([load(b64)], 'a.pdf'), action: 'convert', targetExt: 'docx', newName: 'a.docx', namingMethod: 'template', result: null });
+                        const li = document.createElement('li'); li.dataset.index = 0; li.innerHTML = '<div class="file-name">a</div>'; fileList.appendChild(li);
+                        try {
+                            const res = await convertFile(filesToProcess[0].file, 'docx', 0);
+                            const list = Array.isArray(res) ? res : [res];
+                            out[label] = { order: log.join(','), blobs: await Promise.all(list.map(r => r.blob.text())), tags: list.map(r => r.tag || ''), note: filesToProcess[0].pickNote || '' };
+                        } catch (e) { out[label] = { order: log.join(','), error: e.message }; }
+                    };
+                    await run('both', {}, { ok: true, winner: 0, variants: [{ failed: [] }, { failed: [] }] });
+                    await run('layoutWins', {}, { ok: true, winner: 1, variants: [{ failed: ['склеены слова: 2'] }, { failed: [] }] });
+                    await run('none', {}, { ok: true, winner: -1, variants: [{ failed: ['склеены слова: 2'] }, { failed: ['рисунки не на месте: 1 из 1'] }] });
+                    await run('engineFails', { engineFails: true }, null);
+                    await run('layoutFails', { layoutFails: true }, null);
+                    await run('noCompare', {}, null);
+                    await run('noCompareScan', { scan: true }, null);
+                    // повёрнутая страница: ориентация чтения задаёт направление текста; растр, слой и рамки — в одной ориентации
+                    const open = async s => pdfjsLib.getDocument({ data: load(s) }).promise;
+                    const info = async (s, name) => (await pdfInfo(new File([load(s)], name))).pages[0];
+                    const p0 = await (await open(b64)).getPage(1), p1 = await (await open(sideb64)).getPage(1);
+                    out.turn = [await readingRotation(p0, await p0.getTextContent()), await readingRotation(p1, await p1.getTextContent())];
+                    const a = await pdfPageLayout(p0, await info(b64, 'a.pdf')), b = await pdfPageLayout(p1, await info(sideb64, 'r.pdf'));
+                    const brief = pl => ({ size: [pl.layout.width, pl.layout.height], lines: (pl.layout.items || []).map(i => i.text), rot: (pl.layout.items || []).filter(i => i.rot).length,
+                                          pics: (pl.layout.pictures || []).map(p => p.box.map(Math.round).join(',')) });
+                    out.plain = brief(a); out.turned = brief(b);
+                    releaseCanvas(a.canvas); releaseCanvas(b.canvas);
+                    // вертикальная надпись: отдельный элемент потока; в DOCX — клетка с вертикальным текстом (высота — длина, ширина — кегль)
+                    const ll = await pdfPageLayout(await (await open(labelb64)).getPage(1), await info(labelb64, 'l.pdf'));
+                    out.label = (ll.layout.items || []).filter(i => i.rot).map(i => [i.text, i.rot]);
+                    const fl = buildPageFlow(ll.layout, { linesAsPics: false });
+                    out.rotFlow = (fl.flow || []).filter(e => e.kind === 'rot').map(e => [e.text, e.dir, e.top | 0, e.bottom | 0]);
+                    const z = await JSZip.loadAsync(await (await createLayoutDocx([{ flow: fl, canvas: ll.canvas }])).arrayBuffer());
+                    const m = /<w:tr><w:trPr><w:trHeight w:val="(\d+)"[^>]*\/><w:cantSplit\/><\/w:trPr>(?:<w:tc>.*?<\/w:tc>)?<w:tc><w:tcPr><w:tcW w:w="(\d+)"[^>]*\/><w:textDirection w:val="(\w+)"\/>(.*?)<\/w:tc>/.exec(await z.file('word/document.xml').async('string'));
+                    out.rotCell = m ? { h: +m[1], w: +m[2], dir: m[3], text: m[4].replace(/<[^>]+>/g, '') } : null;
+                    releaseCanvas(ll.canvas);
+                    return out;
+                }""", [b64(pdfb), b64(twob), b64(rotb), b64(lab)])
+                H = '\u002d'                                     # дефис — явно: в исходнике его не отличить от мягкого
+                check('клиент: мягкие дефисы в тексте страницы (Markdown)', r['hyph'] == 'подписывает мастер' + H + 'эксперт. По' + chr(10) + 'тел. (812) 000' + H + '00' + H + '00' + chr(10)
+                      + 'Результаты подписывает кото' + H + chr(10) + 'рый был здесь', repr(r['hyph']))
+                check('клиент: страницы по-прежнему нумеруются, варианты получают имена «Имя (движок)» и «Имя (макет)»',
+                      r['pages'] == ['a_стр1.png', 'a_стр2.png'] and r['variants'] == ['a (движок).docx', 'a (макет).docx'], str(r))
+                check('клиент: страницы PDF классифицированы — текстовая и пустая (скан)', r['kinds'] == {'text': 1, 'scan': 1}, str(r['kinds']))
+                both = r['both']
+                check('PDF → DOCX: движок, затем макет, сверка; годны оба — сохранён вариант движка, молча',
+                      both.get('order') == 'движок,макет,сверка' and both.get('blobs') == ['E'] and not both.get('note'), str(both))
+                lw = r['layoutWins']
+                check('PDF → DOCX: движок не прошёл сверку — сохранён макет', lw.get('order') == 'движок,макет,сверка' and lw.get('blobs') == ['L'], str(lw))
+                none = r['none']
+                check('PDF → DOCX: не годятся оба — два файла с пометками и пояснением недостатков',
+                      none.get('blobs') == ['E', 'L'] and none.get('tags') == ['движок', 'макет'] and 'склеены слова: 2' in none.get('note') and 'рисунки не на месте: 1 из 1' in none.get('note'), str(none))
+                check('PDF → DOCX: движок не справился — макет и без сверки', r['engineFails'].get('order') == 'движок,макет' and r['engineFails'].get('blobs') == ['L'], str(r['engineFails']))
+                check('PDF → DOCX: макет не собрался — сохранён вариант движка', r['layoutFails'].get('order') == 'движок,макет' and r['layoutFails'].get('blobs') == ['E'], str(r['layoutFails']))
+                check('PDF → DOCX: сверить не удалось (старый движок, велик файл) — как раньше: текстовый ведёт движок, со сканом — макет',
+                      r['noCompare'].get('blobs') == ['E'] and r['noCompareScan'].get('blobs') == ['L'], str(r))
+                check('клиент: повёрнутая на 90° страница развёрнута к чтению — тот же растр, строки и рисунки, что у прямой',
+                      r['turn'] == [0, 270] and r['plain'] == r['turned'] and r['plain']['rot'] == 0 and r['plain']['pics'] and r['plain']['size'][1] > r['plain']['size'][0],
+                      str(r['plain'])[:260] + ' / ' + str(r['turned'])[:260])
+                check('клиент: вертикальная надпись — отдельный элемент потока, читается снизу вверх',
+                      r['label'] == [['Образец № 12', 1]] and len(r['rotFlow']) == 1 and r['rotFlow'][0][:2] == ['Образец № 12', 1], str(r['label']) + ' ' + str(r['rotFlow']))
+                rc = r['rotCell'] or {}
+                check('DOCX: надпись — клетка с вертикальным текстом (снизу вверх): высота — длина надписи, ширина — кегль, не выше листа',
+                      rc.get('dir') == 'btLr' and rc.get('text') == 'Образец № 12' and rc.get('h', 0) > 4 * rc.get('w', 9999) and rc.get('h', 99999) < 14570, str(rc))
+                check('ошибок JavaScript в этом прогоне не было', not p4_errors, str(p4_errors))
+                p4.close()
+            finally:
+                srv2.terminate()
+                try:
+                    srv2.wait(timeout=5)
+                except Exception:
+                    srv2.kill()
+
     # ------------------------------------------------------------------ 13
     section('13. Превью содержимого выбранной папки')
     page.evaluate("clearAll()")

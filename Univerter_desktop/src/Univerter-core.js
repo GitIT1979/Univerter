@@ -1088,7 +1088,8 @@ async function renameByContent(i, item) {
     item.result = item.result.map(r => {
       const ext = getExtension(r.name) || item.targetExt;
       const m = /_стр(\d+)\.[^.]+$/.exec(r.name || '');
-      return Object.assign({}, r, { name: `${cand}${m ? '_стр' + m[1] : ''}.${ext}` });
+      const tag = r.tag ? ` (${r.tag})` : '';   // файл-вариант: «Имя (макет).docx»
+      return Object.assign({}, r, { name: `${cand}${m ? '_стр' + m[1] : ''}${tag}.${ext}` });
     });
     item.newName = `${cand}.${item.targetExt}`;
     item.namingMethod = 'content';
@@ -2105,27 +2106,30 @@ async function scanPageBitmap(page) {
   } catch (e) { return null; }
 }
 
-/* Есть ли в PDF страницы без текстового слоя (скан, смесь): локальный движок вкладывает их в DOCX картинкой
-   без распознавания — таблицы и текст теряются; такой файл ведёт браузерный путь, с OCR и макетом */
-async function pdfNeedsOcr(file) {
-  if (typeof pdfjsLib === 'undefined') return false;
+/* Сколько страниц PDF с текстовым слоем и сколько без него (скан, смесь). Локальный движок (pdf2docx) читает
+   только текстовый слой: страницу-скан он вкладывает в DOCX картинкой, таблицы и текст теряются. */
+async function pdfPageKinds(file) {
+  const text = { text: 1, scan: 0 };                 // не удалось открыть — считаем текстовым: дальше решает конвертация
+  if (typeof pdfjsLib === 'undefined') return text;
   const pdf = await openPdfQuiet(file);
-  if (!pdf) return false;
+  if (!pdf) return text;
   try {
+    const kinds = { text: 0, scan: 0 };
     const n = pdf.numPages, step = n > 60 ? 10 : 1;     // в толстом файле — первая, последняя и каждая десятая
     for (let p = 1; p <= n; p++) {
       if (step > 1 && p > 3 && p < n && (p - 1) % step) continue;
       throwIfStopped();
       const page = await pdf.getPage(p);
-      let text = '';
-      try { text = await extractPageText(page); } catch (e) {}
+      let t = '';
+      try { t = await extractPageText(page); } catch (e) {}
       page.cleanup();
-      if (!(text.replace(/\s/g, '').length >= CONFIG.minPageTextChars && isTextReadable(text))) return true;
+      kinds[t.replace(/\s/g, '').length >= CONFIG.minPageTextChars && isTextReadable(t) ? 'text' : 'scan']++;
     }
+    return kinds;
   } catch (e) {
     if (stopRequested) throw e;
+    return text;
   } finally { try { pdf.destroy(); } catch (e) {} }
-  return false;
 }
 
 async function openPdfSafe(file) {
@@ -2187,17 +2191,17 @@ async function renderPageAdaptive(pdf, pageNum, targetMaxSize = CONFIG.renderTar
   try { return await renderPageCanvas(page, targetMaxSize); } finally { page.cleanup(); }
 }
 
-async function renderPageCanvas(page, targetMaxSize = CONFIG.renderTargetPx) {
-  const base = page.getViewport({ scale: 1 });
+async function renderPageCanvas(page, targetMaxSize = CONFIG.renderTargetPx, rotation) {
+  const base = page.getViewport({ scale: 1, rotation });
   const maxSide = Math.max(base.width, base.height) || 1;
   let scale = clamp(targetMaxSize / maxSide, 0.4, 4);
-  let viewport = page.getViewport({ scale });
+  let viewport = page.getViewport({ scale, rotation });
 
   const limit = Math.min(
     CONFIG.maxCanvasSide / Math.max(viewport.width, viewport.height),
     Math.sqrt(CONFIG.maxCanvasArea / (viewport.width * viewport.height))
   );
-  if (limit < 1) { scale *= limit; viewport = page.getViewport({ scale }); }
+  if (limit < 1) { scale *= limit; viewport = page.getViewport({ scale, rotation }); }
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(viewport.width));
@@ -2464,7 +2468,10 @@ function layoutTables(raw, items) {
 function buildPageFlow(layout, opts = {}) {
   const W = layout.width || 1, H = layout.height || 0;
   const exact = !!layout.exact;                      // текстовый слой PDF: геометрия точная, кегль и начертание известны
-  const items = layout.items || [], tables = layout.tables || [];
+  // вертикальные надписи приходят последними в списке строк (номера остальных не сдвигаются): строками они не
+  // бывают — уходят в поток отдельными элементами на своей высоте
+  const verticals = (layout.items || []).filter(it => it && it.rot && it.box);
+  const items = (layout.items || []).filter(it => it && !it.rot), tables = layout.tables || [];
   const asPic = !!opts.linesAsPics;
   const median = a => { const s = a.filter(v => v > 0).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; };
   const area = b => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
@@ -2652,7 +2659,7 @@ function buildPageFlow(layout, opts = {}) {
   const live = it => textLine(it) && !it.hidden;
   const body = items.filter(it => live(it) && (it.block < 0 || !LAYOUT_RUNNING.test(it.label)));
   const hasTable = tables.some(t => t.rows.some(r => r.cells.length));
-  if (!body.length && !hasTable && !kept.length) return null;
+  if (!body.length && !hasTable && !kept.length && !verticals.length) return null;
   const ihs = body.filter(it => it.t == null && !/^table$/i.test(it.label)).map(it => it.ih);
   const medIh = median(ihs) || median(body.map(it => it.ih)) || median(body.map(it => it.box[3] - it.box[1])) || 30;
   let cx0 = body.length ? Math.min(...body.map(it => it.box[0])) : Infinity;
@@ -2890,6 +2897,13 @@ function buildPageFlow(layout, opts = {}) {
     for (let i = 0; i < flow.length; i++) if (flow[i].top > cy) { at = i; break; }
     flow.splice(at, 0, { kind: 'img', box: g.box, top: g.box[1], bottom: g.box[3] });
   }
+  for (const it of verticals.slice().sort((a, b) => a.box[1] - b.box[1])) {   // вертикальная надпись — перед первым элементом ниже её верха
+    let at = flow.length;
+    for (let i = 0; i < flow.length; i++) if (flow[i].top >= it.box[1]) { at = i; break; }
+    const spec = paraSpec([it], '');
+    flow.splice(at, 0, { kind: 'rot', box: it.box.slice(), top: it.box[1], bottom: it.box[3], text: it.text, items: [it],
+                         size: spec.size, bold: spec.bold, italic: spec.italic, dir: it.rot > 0 ? 1 : -1, before: 0 });
+  }
   /* Колонки: абзацы, лежащие рядом (шапка бланка в две колонки, адресат | дата, подпись | фамилия), уходят в таблицу
      без рамок — иначе правая колонка окажется ниже левой. В отрезке абзацев и рисунков между таблицами ищется пара
      соседних по высоте элементов с просветом (пару начинают абзацы и рисунки высотой в строку-две — строки, которые
@@ -3029,6 +3043,7 @@ function buildPageFlow(layout, opts = {}) {
     el.leftPx = el.items ? Math.min(...el.items.map(it => it.box[0])) : box0[0];
     el.right = el.items ? Math.max(...el.items.map(it => it.box[2])) : box0[2];
     if (el.kind === 'img') { el.left = tw(el.box[0] - cx0); el.width = tw(el.box[2] - el.box[0]); }
+    if (el.kind === 'rot') el.left = tw(el.box[0] - cx0);
     if (el.kind === 'cols') {                          // интервалы внутри колонки — от предыдущего абзаца этой же колонки
       for (const c of el.cols) c.forEach((p, j) => { p.inside = j ? tw(Math.max(0, p.top - c[j - 1].bottom - g0)) : 0; });
     }
@@ -3091,7 +3106,7 @@ function unifyRunning(layouts) {
   for (const L of pages) {
     const H = L.height || 1;
     for (const it of L.items || []) {
-      if (!it.text || !it.box || it.pic || Number.isInteger(it.t)) continue;   // строка таблицы — не колонтитул
+      if (!it.text || !it.box || it.pic || it.rot || Number.isInteger(it.t)) continue;   // строка таблицы и вертикальная надпись — не колонтитул
       const cy = (it.box[1] + it.box[3]) / 2;
       const zone = cy < 0.14 * H ? 'Page-Header' : cy > 0.86 * H ? 'Page-Footer' : null;
       if (zone) (seen[zone + '|' + runningKey(it.text)] = seen[zone + '|' + runningKey(it.text)] || []).push([L, it, zone]);
@@ -3115,10 +3130,14 @@ function unifyRunning(layouts) {
   }
 }
 
-/* Фрагменты текстового слоя страницы PDF: [x0, x1, базовая, кегль, флаги (1 — полужирный, 2 — курсив), текст] в пунктах */
-async function pdfTextFrags(page) {
-  const tc = await page.getTextContent();
-  const vp = page.getViewport({ scale: 1 });
+/* Фрагменты текстового слоя страницы PDF: [x0, x1, базовая, кегль, флаги (1 — полужирный, 2 — курсив), текст]
+   в пунктах. Текст, набранный вертикально (подпись у края чертежа, ярлык на фото), несёт ещё три элемента:
+   направление чтения (1 — снизу вверх, −1 — сверху вниз) и рамку по длине текста [y0, y1].
+   rotation — полный поворот страницы (её /Rotate плюс ориентация чтения, см. readingRotation):
+   координаты — в ориентации растра, показанного с тем же поворотом */
+async function pdfTextFrags(page, tc, rotation) {
+  tc = tc || await page.getTextContent();
+  const vp = page.getViewport({ scale: 1, rotation });
   const T = pdfjsLib.Util;
   const out = [];
   const fontOf = name => {
@@ -3131,8 +3150,11 @@ async function pdfTextFrags(page) {
     const dx = m[0] / adv * width, dy = m[1] / adv * width, ux = m[2] / up * up, uy = m[3] / up * up;
     const xs = [m[4], m[4] + dx, m[4] + ux, m[4] + dx + ux], ys = [m[5], m[5] + dy, m[5] + uy, m[5] + dy + uy];
     const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-    const e = Math.abs(m[1]) > 0.2 * adv ? Math.max(em || up, (y1 - y0) / 0.97) : (em || up);   // повёрнутый текст: рамка выше кегля — приводим к рамке строки
-    out.push([x0, x1, Math.abs(m[1]) > 0.2 * adv ? y0 + 0.75 * e : m[5], e, fl, str]);
+    if (Math.abs(m[1]) > 0.2 * adv) {                  // вертикальный текст идёт вверх (отрицательный наклон) или вниз
+      out.push([x0, x1, y0, em || up, fl, str, m[1] < 0 ? 1 : -1, y0, y1]);
+      return;
+    }
+    out.push([x0, x1, m[5], em || up, fl, str]);
   };
   for (const it of tc.items) {
     if (typeof it.str !== 'string') continue;
@@ -3172,34 +3194,110 @@ function layoutFromFrags(frags, k, canvas) {
 function layoutFromTextLayer(res, canvas) {
   const byIndex = new Map();
   (res.lines || []).forEach((l, i) => { const box = normalizeBox(l.box); if (box) byIndex.set(i, { i, box, conf: 100, ang: 0, ih: 0.8 * (Number(l.em) || 0), em: Number(l.em) || 0,
-    bold: !!l.bold, italic: !!l.italic, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, pic: !!l.pic, drop: !l.text, text: String(l.text || '') }); });
+    bold: !!l.bold, italic: !!l.italic, t: Number.isInteger(l.t) ? l.t : null, label: '', block: -1, pic: !!l.pic, rot: Number(l.rot) || 0, drop: !l.text, text: String(l.text || '') }); });
   const litems = [...byIndex.values()];
   const blocks = (res.blocks || []).map(b => { const box = normalizeBox(b.bbox); return box ? { label: String(b.label || ''), box, items: (b.lines || []).filter(k => byIndex.has(k)) } : null; }).filter(Boolean);
   blocks.forEach((b, bi) => b.items.forEach(k => { byIndex.get(k).block = bi; byIndex.get(k).label = b.label; }));
   return { width: canvas.width, height: canvas.height, items: litems, blocks, tables: layoutTables(res.tables, byIndex), pictures: layoutPictures(res.pictures), frame: normalizeBox(res.frame), shades: layoutShades(res.shades), exact: true };
 }
 
-async function engineLayout(canvas, frags) {
+async function engineLayout(canvas, frags, images, soft) {
   const res = await rejectOnStop(fetchAbortable(`${helperInfo.url}/layout`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ image: canvas.toDataURL('image/jpeg', 0.88), frags }) }, CONFIG.ocrPageTimeout, 'макет'));
+    body: JSON.stringify({ image: canvas.toDataURL('image/jpeg', 0.88), frags, images, soft }) }, CONFIG.ocrPageTimeout, 'макет'));
   let j = null;
   try { j = await res.json(); } catch (e) { /* не JSON */ }
   if (!res.ok || !j || !j.ok) throw new Error((j && j.error) || `макет: HTTP ${res.status}`);
   return j;
 }
 
+/* О страницах PDF то, чего не даёт pdf.js (движок, /pdfinfo): по каждой странице — слова текстового слоя
+   с мягким дефисом (pdf.js его выбрасывает, а на странице это напечатанный дефис: «мастер-эксперт» выходит
+   «мастерэксперт») и рамки картинок в пунктах (светлые части фото не дают чернала — по растру рамку не найти).
+   Движка нет либо он без /pdfinfo — null: макет строится без этого. Ответ читается один раз на файл */
+async function pdfInfo(file) {
+  if (file._pdfInfo) return file._pdfInfo;
+  file._pdfInfo = (async () => {
+    try {
+      const res = await rejectOnStop(fetchAbortable(`${helperInfo.url}/pdfinfo`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file },
+        3 * 60 * 1000, 'сведения о PDF'));
+      const j = await res.json().catch(() => null);
+      return res.ok && j && j.ok && Array.isArray(j.pages) ? j : null;
+    } catch (e) {
+      if (stopRequested) throw e;
+      console.warn('Сведения о PDF недоступны:', e);
+      return null;
+    }
+  })();
+  try { return await file._pdfInfo; } catch (e) { file._pdfInfo = null; throw e; }   // «Остановить» не должно запоминаться на повтор
+}
+
+/* Текст страницы (Markdown) — с теми же возвращёнными дефисами: в слове внутри строки и на конце строки,
+   на которой слово оборвалось (продолжение — на следующей). Для макета строк это делает движок */
+function softHyphenText(text, words) {
+  let lines = String(text).split('\n');
+  const NW = '[^\\p{L}\\p{N}]';                      // «не буква»: \w в JavaScript знает только латиницу
+  for (const raw of words || []) {
+    const parts = String(raw).toLowerCase().split('\xad');
+    parts[0] = parts[0].replace(new RegExp('^' + NW + '+', 'u'), '');
+    parts[parts.length - 1] = parts[parts.length - 1].replace(new RegExp(NW + '+$', 'u'), '');
+    if (parts.some(p => !p)) continue;
+    const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (lines.some(l => l.toLowerCase().includes(parts.join('')))) {
+      const re = new RegExp('(?<![\\p{L}\\p{N}])(' + parts.map(esc).join(')(') + ')(?![\\p{L}\\p{N}])', 'giu');
+      lines = lines.map(l => l.replace(re, (...m) => m.slice(1, parts.length + 1).join('-')));   // «000-00-00»
+    } else {
+      const end = new RegExp('(?<![\\p{L}\\p{N}])' + esc(parts[0]) + '\\s*$', 'iu');
+      lines = lines.map(l => end.test(l) ? l.replace(/\s+$/, '') + '-' : l);
+    }
+  }
+  return lines.join('\n');
+}
+
+/* Ориентация чтения страницы (дополнительный поворот по часовой стрелке, при котором основной текст
+   горизонтален). pdf.js даёт текст в неповёрнутых координатах, а показывается страница со своим поворотом
+   (/Rotate): страница, сохранённая без нужного поворота или с лишним, показывает текст вертикально либо
+   вверх ногами — и строки макета перемешиваются. Ориентацию задаёт направление самого текста */
+function readingRotation(page, tc) {
+  const T = pdfjsLib.Util, vp = page.getViewport({ scale: 1 });
+  const weight = [0, 0, 0, 0];                        // вправо | вниз | влево (вверх ногами) | вверх
+  for (const it of tc.items) {
+    if (typeof it.str !== 'string' || !it.str.trim()) continue;
+    const m = T.transform(vp.transform, it.transform);
+    weight[((Math.round(Math.atan2(m[1], m[0]) / (Math.PI / 2)) % 4) + 4) % 4] += it.str.length;
+  }
+  const best = weight.indexOf(Math.max(...weight));
+  return best && weight[best] >= 0.7 * weight.reduce((a, b) => a + b, 0) ? (4 - best) * 90 % 360 : 0;
+}
+
+/* Рамка из показанных координат — в координатах страницы, повёрнутой на turn градусов по часовой стрелке */
+function turnedRect(r, turn, W, H) {
+  const map = ([x, y]) => turn === 90 ? [H - y, x] : turn === 180 ? [W - x, H - y] : turn === 270 ? [y, W - x] : [x, y];
+  const q = [map([r[0], r[1]]), map([r[2], r[3]])];
+  return [Math.min(q[0][0], q[1][0]), Math.min(q[0][1], q[1][1]), Math.max(q[0][0], q[1][0]), Math.max(q[0][1], q[1][1])];
+}
+
 /* Страница текстового PDF → {layout, canvas}: строки собирает движок (он же находит на растре линейки
-   таблиц и рисунки), абзацы, заголовки и списки — по геометрии строк. Без движка — строки построчно */
-async function pdfPageLayout(page) {
-  const frags = await pdfTextFrags(page);
+   таблиц и рисунки), абзацы, заголовки и списки — по геометрии строк. Без движка — строки построчно.
+   facts — страница из pdfInfo: мягкие дефисы слов и рамки картинок */
+async function pdfPageLayout(page, facts) {
+  const tc = await page.getTextContent();
+  const turn = readingRotation(page, tc);             // растр, текстовый слой и рамки картинок — в одной ориентации
+  const rotation = (page.rotate + turn) % 360;
+  const frags = await pdfTextFrags(page, tc, rotation);
   if (!frags.length) return null;
-  const canvas = await renderPageCanvas(page, CONFIG.textPageRenderPx);
+  const canvas = await renderPageCanvas(page, CONFIG.textPageRenderPx, rotation);
   try {
-    const vp = page.getViewport({ scale: 1 }), k = canvas.width / vp.width;
+    const vp = page.getViewport({ scale: 1, rotation }), k = canvas.width / vp.width;
+    // рамки картинок — в пиксели растра; страница по pdf.js и по движку должна быть того же размера
+    const pf = facts && Number.isFinite(facts.w) && Number.isFinite(facts.h) ? facts : null;
+    const shown = pf ? (turn % 180 ? [pf.h, pf.w] : [pf.w, pf.h]) : [];
+    const same = pf && Math.abs(shown[0] * k - canvas.width) <= 0.02 * canvas.width && Math.abs(shown[1] * k - canvas.height) <= 0.02 * canvas.height;
+    const images = same ? (pf.images || []).map(r => turnedRect(r, turn, pf.w, pf.h).map(v => v * k)) : [];
     let layout = null;
     if (typeof helperInfo !== 'undefined' && helperInfo && helperInfo.url) {
-      try { layout = layoutFromTextLayer(await engineLayout(canvas, frags.map(f => [f[0] * k, f[1] * k, f[2] * k, f[3] * k, f[4], f[5]])), canvas); }
-      catch (e) { if (stopRequested) throw e; console.warn('Макет по растру недоступен, страницы — построчно:', e.message); }
+      const px = fr => [fr[0] * k, fr[1] * k, fr[2] * k, fr[3] * k, fr[4], fr[5]].concat(fr.length > 6 ? [fr[6], fr[7] * k, fr[8] * k] : []);
+      try { layout = layoutFromTextLayer(await engineLayout(canvas, frags.map(px), images, (pf && pf.soft) || []), canvas); }
+      catch (e) { if (stopRequested) throw e; console.warn('Макет по растру недоступен, страницы — построчно:', e); }
     }
     return { layout: layout || layoutFromFrags(frags, k, canvas), canvas };
   } catch (e) { releaseCanvas(canvas); throw e; }
@@ -3207,11 +3305,11 @@ async function pdfPageLayout(page) {
 
 /* Страница PDF с текстовым слоем → заготовка для DOCX: макет (строки собирает движок, таблицы и рисунки —
    по растру страницы) и сжатый растр, из которого потом вырезаются рисунки. Макет не построился — страница картинкой */
-async function textPageSpec(pdf, pageNum, index, total) {
+async function textPageSpec(pdf, pageNum, index, total, facts) {
   updateFileProgress(index, ((pageNum - 0.5) / total) * 100, `Стр. ${pageNum}/${total}: макет...`);
   const spec = { layout: null, linesAsPics: false };
   try {
-    const pl = await pdfPageLayout(await pdf.getPage(pageNum));
+    const pl = await pdfPageLayout(await pdf.getPage(pageNum), facts);
     try { spec.blob = await canvasToBlob(pl.canvas, 'image/jpeg', CONFIG.jpegQuality); spec.width = pl.canvas.width; spec.height = pl.canvas.height; }
     finally { releaseCanvas(pl.canvas); }
     spec.layout = pl.layout;
@@ -3353,6 +3451,31 @@ async function createLayoutDocx(pages, opts = {}) {
     });
     return xml + '</w:tr></w:tbl>';
   };
+  /* Повёрнутая надпись (текст набран вертикально: подпись у края чертежа, ярлык на фото, наименование учреждения
+     вдоль края бланка) — строка таблицы без рамок: пустая клетка-отступ до места надписи и клетка с вертикальным
+     направлением текста (снизу вверх или сверху вниз). Текст идёт вдоль высоты клетки: ширина клетки — строка текста
+     (кегль), высота — длина надписи в шрифте документа (он шире исходного, переноситься она не должна); длиннее
+     листа — несколькими строками по порядку чтения. maxLen — высота полосы набора листа в пунктах */
+  const rotXml = (el, pt, maxLen) => {
+    const none = `<w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(t => `<w:${t} w:val="none" w:sz="0" w:space="0" w:color="auto"/>`).join('')}</w:tblBorders>`;
+    const bold = !!el.bold, o = scaled(el), size = o.size;
+    const w = Math.max(Math.round((el.box[2] - el.box[0]) * pt * 20 * ctx.fit), lineTw(size)) + 60;   // толщина надписи — не меньше строки
+    const left = Math.min(Math.max(0, el.left || 0), Math.max(0, DOCX_TEXT_W - w));
+    const rest = Math.max(0, DOCX_TEXT_W - left - w);
+    const blank = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>';
+    const empty = cw => cw ? `<w:tc><w:tcPr><w:tcW w:w="${cw}" w:type="dxa"/></w:tcPr>${blank}</w:tc>` : '';
+    const parts = measureText(el.text, size, bold, LAYOUT_FAMILY) > maxLen ? wrapText(el.text, size, maxLen, bold, LAYOUT_FAMILY) : [el.text];
+    if (el.dir > 0) parts.reverse();                      // снизу вверх: продолжение — в строке над началом
+    const rows = parts.map(text => {
+      const h = Math.round(measureText(text, size, bold, LAYOUT_FAMILY) * 20 * 1.05) + 120;
+      return `<w:tr><w:trPr><w:trHeight w:val="${h}" w:hRule="atLeast"/><w:cantSplit/></w:trPr>${empty(left)}` +
+        `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/><w:textDirection w:val="${el.dir > 0 ? 'btLr' : 'tbRl'}"/><w:vAlign w:val="center"/></w:tcPr>` +
+        `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>${runXml(text, o)}</w:p></w:tc>${empty(rest)}</w:tr>`;
+    }).join('');
+    return `<w:tbl><w:tblPr><w:tblW w:w="${DOCX_TEXT_W}" w:type="dxa"/>${none}<w:tblLayout w:type="fixed"/>` +
+      `<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
+      `<w:tblGrid>${[left, w, rest].filter(cw => cw > 0).map(cw => `<w:gridCol w:w="${cw}"/>`).join('')}</w:tblGrid>${rows}</w:tbl>`;
+  };
   /* Высота страницы в твипах — оценка по переносам (шрифт документа меряется на холсте): чтобы решить,
      вписывается ли исходная страница в лист или её нужно уменьшить */
   const lineTw = size => size * 1.15 * 20;
@@ -3370,6 +3493,7 @@ async function createLayoutDocx(pages, opts = {}) {
       gaps.v += el.before || 0;
       let h = 0;
       if (el.kind === 'p') h = paraH(el);
+      else if (el.kind === 'rot') h = (el.bottom - el.top) * pt * 20 * ctx.fit + 120;
       else if (el.kind === 'img') h = el.img ? Math.max(lineTw(11), el.img.height * Math.min(pt * 12700, DOCX_TEXT_W / 20 * 12700 / Math.max(1, el.img.width)) * ctx.fit / 635) : 0;
       else if (el.kind === 'table') {
         const widths = colWidths(el);
@@ -3438,6 +3562,13 @@ async function createLayoutDocx(pages, opts = {}) {
       if (el.kind === 'table' && out.length && out[out.length - 1].kind === 'table') out.push(sep);
       if (el.kind === 'table') { out.push({ kind: 'table', xml: tableXml(el, pg.flow.ptPerPx) }); continue; }
       if (el.kind === 'cols') { out.push({ kind: 'table', xml: colsXml(el, pg.flow.ptPerPx) }); continue; }
+      // вертикальная надпись: перед таблицей — пустой абзац с интервалом до неё (у таблицы интервала нет)
+      if (el.kind === 'rot') {
+        const maxLen = ((pg.flow.landscape ? 11906 : 16838) - 2268) / 20 - 30;   // полоса набора листа без полей
+        out.push({ kind: 'p', xml: `<w:p><w:pPr><w:spacing w:before="${beforeOf(el)}" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>` },
+                 { kind: 'table', xml: rotXml(el, pg.flow.ptPerPx, maxLen) });
+        continue;
+      }
       if (el.kind === 'img') {
         if (!el.img) continue;
         try {
